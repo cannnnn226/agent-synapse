@@ -643,7 +643,22 @@ REGISTRY.register(ClaudeTargetAdapter())
 
 # MARK: - 温和可见回传唤醒器（键鼠空闲避让 + 草稿防覆盖）
 
-def send_macos_notification(title: str, subtitle: str, body: str) -> bool:
+def send_macos_notification(title: str, subtitle: str, body: str, task_id: Optional[str] = None) -> bool:
+    # 优先经运行中的 AgentSynapse.app 原生 UNUserNotificationCenter 发送（自带 App 图标且支持点击直达会话）
+    gui_bin = find_gui_bin()
+    if gui_bin:
+        cmd = [gui_bin, "notify", "--title", title, "--subtitle", subtitle, "--body", body]
+        if task_id:
+            cmd += ["--task", task_id]
+        res = _run(cmd, timeout=6)
+        if res.returncode == 0:
+            try:
+                info = json.loads(res.stdout)
+                if info.get("ok"):
+                    return True
+            except json.JSONDecodeError:
+                pass
+    # 兜底：未安装/未运行 App 时使用系统原生 osascript（零权限 CLI 模式可用）
     script = (
         "on run argv\n"
         "display notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv)\n"
@@ -700,13 +715,51 @@ def _resolve_caller_session_title(agent: str, session_id: str) -> str:
     return ""
 
 
+def _sanitize_notify_title(raw: str, max_len: int = 22) -> str:
+    """将外部会话标题清洗为简短单行，适合 macOS 通知副标题展示。"""
+    if not raw:
+        return ""
+    for line in str(raw).replace("\r\n", "\n").splitlines():
+        s = line.strip().lstrip("#").strip()
+        if not s or s.lower().startswith("files mentioned by the user"):
+            continue
+        if len(s) > max_len:
+            return s[: max_len - 1] + "…"
+        return s
+    return ""
+
+
+def _format_notify_subtitle(task: dict[str, Any]) -> str:
+    """生成带会话名称的通知副标题，如 `codex（客观评价…）→ agy（AgentSynapse）`。"""
+    target_agent = str(task.get("targetAgent") or "").strip()
+    caller_agent = str(task.get("callerAgent") or "").strip()
+    target_title = _sanitize_notify_title(
+        str(task.get("sessionTitle") or "")
+        or _resolve_caller_session_title(target_agent, str(task.get("targetSession") or ""))
+    )
+    caller_title = _sanitize_notify_title(
+        str(task.get("callerTitle") or "")
+        or _resolve_caller_session_title(caller_agent, str(task.get("callerSession") or ""))
+        or str(task.get("callerWindow") or "")
+    )
+    src = f"{target_agent}（{target_title}）" if target_title else target_agent
+    dst = f"{caller_agent}（{caller_title}）" if caller_title else caller_agent
+    return f"{src} → {dst}" if (src and dst) else (src or dst)
+
+
 def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
     caller_agent = task["callerAgent"]
     caller_session = task["callerSession"]
+    task_id = task.get("task")
     mode = resolve_wake_mode(caller_agent, task.get("wakeMode", "auto"), task.get("callerApp"))
 
     if mode == "notify":
-        ok = send_macos_notification("Agent Synapse 回传", f"{task['targetAgent']} → {caller_agent}", message[:180])
+        ok = send_macos_notification(
+            "Agent Synapse 任务提醒",
+            _format_notify_subtitle(task),
+            message[:180],
+            task_id=task_id,
+        )
         return {"status": "notified" if ok else "not_queued", "wakeChannel": "notify"}
 
     if mode == "codex_queue":
@@ -758,7 +811,12 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
         channel_name = "tui_terminal" if is_tui else "app"
 
         if not gui_bin or not app_name:
-            ok_n = send_macos_notification("Agent Synapse 回传", f"{task['targetAgent']} → {caller_agent}", message[:180])
+            ok_n = send_macos_notification(
+                "Agent Synapse 回传",
+                _format_notify_subtitle(task),
+                message[:180],
+                task_id=task_id,
+            )
             return {
                 "status": "notified" if ok_n else "not_queued",
                 "wakeChannel": f"{channel_name}_fallback_notify",
@@ -787,6 +845,11 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
         bg_needs_flash = False
         if not is_tui and caller_session:
             caller_session_title = _resolve_caller_session_title(caller_agent, caller_session)
+        session_tag = _sanitize_notify_title(caller_session_title or title_filter)
+        if session_tag:
+            retry_hint = f"[{session_tag}] {retry_hint}"
+            draft_hint = f"[{session_tag}] {draft_hint}"
+            busy_hint = f"[{session_tag}] {busy_hint}"
 
         # 多会话桌面 App（agy / zcode / codex）必须具备精确窗口标题或反查出的会话标题，缺失定位条件时绝不盲目投递到 windows[0]
         multi_session_desktop_agents = {"agy", "zcode", "codex"}
@@ -795,6 +858,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                 "Synapse 回传已就绪（缺少会话定位条件）",
                 retry_hint,
                 message[:160],
+                task_id=task_id,
             )
             return {
                 "status": "deferred_window_mismatch",
@@ -826,6 +890,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                             "Synapse 回传已就绪（输入框有草稿）",
                             draft_hint,
                             message[:160],
+                            task_id=task_id,
                         )
                         return {"status": "deferred_draft", "wakeChannel": "app", "app": app_name}
                     if bg_detail in ("window_title_not_matched", "session_not_matched"):
@@ -833,6 +898,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                             "Synapse 回传已就绪（未定位到原会话）",
                             retry_hint,
                             message[:160],
+                            task_id=task_id,
                         )
                         return {"status": "deferred_window_mismatch", "wakeChannel": "app", "app": app_name, "detail": bg_detail}
                     if bg_detail == "react_requires_active_window":
@@ -841,6 +907,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                                 "Synapse 回传已就绪（已禁止切窗）",
                                 retry_hint,
                                 message[:160],
+                                task_id=task_id,
                             )
                             return {
                                 "status": "deferred_no_flash",
@@ -855,6 +922,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                             "Synapse 回传已就绪（未定位到目标输入框）",
                             retry_hint,
                             message[:160],
+                            task_id=task_id,
                         )
                         return {"status": "deferred_window_mismatch", "wakeChannel": "app", "app": app_name, "detail": bg_detail}
                 except json.JSONDecodeError:
@@ -864,8 +932,9 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
         if is_tui and not title_filter:
             ok_n = send_macos_notification(
                 "Synapse 回传已就绪（终端 TUI）",
-                f"为防误写入 {app_name} 其他标签，已安全通知；可在控制台点「切到会话」一键恢复",
+                _format_notify_subtitle(task),
                 message[:160],
+                task_id=task_id,
             )
             return {
                 "status": "notified" if ok_n else "not_queued",
@@ -882,6 +951,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                     "Synapse 回传已就绪（检测到操作中）",
                     busy_hint,
                     message[:160],
+                    task_id=task_id,
                 )
                 return {"status": "deferred_busy", "wakeChannel": channel_name, "app": app_name}
 
@@ -909,6 +979,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                             "Synapse 回传已就绪（输入框有草稿）",
                             draft_hint,
                             message[:160],
+                            task_id=task_id,
                         )
                         return {"status": "deferred_draft", "wakeChannel": "app", "app": app_name}
                     if det in ("window_title_not_matched", "session_not_matched", "no_composer_found", "no_ax_windows"):
@@ -916,6 +987,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                             "Synapse 回传已就绪（未定位到原会话）",
                             retry_hint,
                             message[:160],
+                            task_id=task_id,
                         )
                         return {"status": "deferred_window_mismatch", "wakeChannel": "app", "app": app_name, "detail": det}
                 except json.JSONDecodeError:
@@ -934,6 +1006,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                         "Synapse 回传已就绪（输入框有草稿）",
                         draft_hint,
                         message[:160],
+                        task_id=task_id,
                     )
                     return {"status": "deferred_draft", "wakeChannel": channel_name, "app": app_name}
             except json.JSONDecodeError:
@@ -944,7 +1017,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
         if title_filter:
             focus_cmd += ["--title", title_filter]
         if _run(focus_cmd, timeout=10).returncode != 0:
-            send_macos_notification("Agent Synapse 回传", f"无法聚焦 {app_name}", message[:180])
+            send_macos_notification("Agent Synapse 回传", _format_notify_subtitle(task), message[:180], task_id=task_id)
             return {"status": "not_queued", "wakeChannel": channel_name, "issue": "focus_failed"}
 
         click_xy = task.get("callerInputXY")

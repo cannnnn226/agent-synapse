@@ -1068,7 +1068,7 @@ for line in sys.stdin:
         }
         with patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
              patch.object(adapters, "_run", side_effect=lambda c, timeout=10: calls.append(c)), \
-             patch.object(adapters, "send_macos_notification", side_effect=lambda *a: notifies.append(a)):
+             patch.object(adapters, "send_macos_notification", side_effect=lambda *a, **kw: notifies.append(a)):
             res = adapters.wake_caller(task_missing, "hello")
         self.assertEqual(res["status"], "deferred_window_mismatch")
         self.assertEqual(res["detail"], "missing_session_locator")

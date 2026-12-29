@@ -32,7 +32,7 @@
    - **`tui`（终端 TUI）**：与桌面 App 解耦，绑定本机终端（Wave / Terminal / iTerm2 / Ghostty / WezTerm / Warp），一键自动新开标签页续聊；
    - **`cli`（原生 CLI）**：纯协议层直连，零系统权限、零焦点打扰；
    - **`acp`（ACP 协议）**：标准 Agent Client Protocol JSON-RPC 2.0 零权限直连（内置自动探测 OpenCode / Gemini CLI，也支持自定义 ACP Server）；
-   - **`notify`（仅通知）**：只弹系统通知，不操作任何窗口。
+   - **`notify`（仅提醒我）**：只弹 macOS 系统横幅提醒你，不自动唤醒 Agent，也不操作任何窗口。
 3. **温和桌面接管 & 硬安全护栏**：
    - 回传前通过 macOS 原生 `CGEventSourceSecondsSinceLastEventType` 检测键鼠空闲（默认 ≥ 2 秒），并经原生 AX 辅助功能树核查输入框草稿（`draft-check`）；**用户正在打字或输入框有草稿时绝不抢焦点、绝不覆盖草稿**，柔和退避为系统通知并支持 `synapse wake-retry`。
    - **方向边界透明**：发往 Codex 走原生队列（全程零切窗）；发往 Electron 桌面 App（如 Antigravity）在窗口非激活时受 Chromium 限制会先等空闲再微闪 ~0.25 秒发送并立刻还原原前台窗口；如需严格禁止切窗，可传 `--no-flash` / `noFlash: true` 直接退避为系统通知。
@@ -146,7 +146,7 @@ macOS 会按二进制代码签名记录辅助功能与屏幕录制权限：
 
 打开 `AgentSynapse.app` → **「神经突触与路由」**：
 - 画布会自动扫描并展示你本机已安装的 Agent（未装的不显示）；
-- 点击任意节点，选择它在本机的默认交互/回传方式（`原窗口 App`、`终端 TUI`、`原生 CLI`、`ACP 协议` 或 `仅通知`），TUI 模式可直接选择你常用的终端（Wave / Terminal / iTerm2 / Ghostty / WezTerm / Warp）；
+- 点击任意节点，选择它在本机的默认交互/回传方式（`原窗口 App`、`终端 TUI`、`原生 CLI`、`ACP 协议` 或 `仅提醒我`），TUI 模式可直接选择你常用的终端（Wave / Terminal / iTerm2 / Ghostty / WezTerm / Warp）；
 - 平时不用的 Agent 可在右侧卡片点 **「禁用」** 隐藏，保持画布清爽（随时在画布下方一键恢复）；
 - 调完点右下角 **「保存配置（⌘S）」** 立即生效。
 

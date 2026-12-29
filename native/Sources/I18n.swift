@@ -37,7 +37,7 @@ enum L10n {
         case "tui": return t("终端 TUI", "Terminal TUI", lang: lang)
         case "cli": return t("原生 CLI", "Native CLI", lang: lang)
         case "acp": return t("ACP 协议", "ACP Protocol", lang: lang)
-        case "notify": return t("仅通知", "Notify Only", lang: lang)
+        case "notify": return t("仅提醒我", "Alert Me", lang: lang)
         default: return mode
         }
     }
@@ -48,7 +48,7 @@ enum L10n {
         case "tui": return "TUI"
         case "cli": return "CLI"
         case "acp": return "ACP"
-        case "notify": return t("通知", "Notify", lang: lang)
+        case "notify": return t("提醒", "Alert", lang: lang)
         default: return mode
         }
     }

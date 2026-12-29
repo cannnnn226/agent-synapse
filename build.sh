@@ -23,7 +23,7 @@ SOURCES=(
 )
 
 swiftc -O -target "${ARCH}-apple-macos12.0" \
-  -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework Carbon -lsqlite3 \
+  -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework Carbon -framework UserNotifications -lsqlite3 \
   -o "$DIST/synapse-gui" \
   "${SOURCES[@]}"
 

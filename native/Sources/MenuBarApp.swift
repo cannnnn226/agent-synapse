@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import UserNotifications
 
 // MARK: - 原生 macOS 侧边栏主控制台（支持自由拉伸、原生全屏、Auto Layout 响应式布局、语言下拉选择、神经突触双向联动）
 
@@ -395,6 +396,10 @@ final class MainConsoleWindowController: NSObject, NSWindowDelegate {
     var isWindowVisible: Bool {
         guard let w = window else { return false }
         return w.isVisible && !w.isMiniaturized
+    }
+
+    func hideForJump() {
+        window?.orderOut(nil)
     }
 
     func show(tab: ConsoleTab? = nil) {
@@ -1232,6 +1237,12 @@ final class MainConsoleWindowController: NSObject, NSWindowDelegate {
         searchBox.layer?.borderColor = NSColor.white.withAlphaComponent(0.11).cgColor
         searchBox.layer?.borderWidth = 0.85
 
+        let searchIcon = NSImageView()
+        searchIcon.translatesAutoresizingMaskIntoConstraints = false
+        let iconCfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        searchIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?.withSymbolConfiguration(iconCfg)
+        searchIcon.contentTintColor = NSColor.white.withAlphaComponent(0.45)
+
         let search = NSSearchField()
         search.translatesAutoresizingMaskIntoConstraints = false
         search.sendsSearchStringImmediately = true
@@ -1243,13 +1254,20 @@ final class MainConsoleWindowController: NSObject, NSWindowDelegate {
         search.focusRingType = .none
         search.font = .systemFont(ofSize: 12)
         search.textColor = .white
+        // 去掉无边框 NSSearchField 自带放大镜（AppKit 无边框时不会给自带图标留左边距，会与文字重叠），改由左侧独立图标布局
+        (search.cell as? NSSearchFieldCell)?.searchButtonCell = nil
         search.target = self
         search.action = #selector(handleTaskSearchChanged(_:))
         search.placeholderString = L10n.t("搜索会话 / 派单 / Agent", "Search sessions / dispatches / agents")
         taskSearchField = search
+        searchBox.addSubview(searchIcon)
         searchBox.addSubview(search)
         NSLayoutConstraint.activate([
-            search.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 6),
+            searchIcon.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 9),
+            searchIcon.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
+            searchIcon.widthAnchor.constraint(equalToConstant: 13),
+            searchIcon.heightAnchor.constraint(equalToConstant: 13),
+            search.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 6),
             search.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -6),
             search.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
         ])
@@ -1578,7 +1596,7 @@ final class MainConsoleWindowController: NSObject, NSWindowDelegate {
         presetCaptionLabel?.stringValue = L10n.t("一键全部切换", "Quick Preset", lang: lang)
         presetControl?.setLabel(L10n.t("智能默认", "Smart Auto", lang: lang), forSegment: 0)
         presetControl?.setLabel(L10n.t("全部原窗口 App", "All Visible App", lang: lang), forSegment: 1)
-        presetControl?.setLabel(L10n.t("全部仅通知", "All Notify", lang: lang), forSegment: 2)
+        presetControl?.setLabel(L10n.t("全部仅提醒", "All Alert Me", lang: lang), forSegment: 2)
 
         minIdleTitleLabel?.stringValue = L10n.t("防打扰空闲阈值：", "Idle Guard:", lang: lang)
         copyMCPButton?.title = L10n.t("复制 MCP 配置", "Copy MCP JSON", lang: lang)
@@ -2010,7 +2028,10 @@ final class MainConsoleWindowController: NSObject, NSWindowDelegate {
                 inspectorAppPopup?.isHidden = true
                 inspectorACPField?.isHidden = true
                 inspectorInfoLabel?.isHidden = false
-                inspectorInfoLabel?.stringValue = L10n.t("仅发 macOS 系统通知，不切窗口也不调 CLI", "macOS notification only (no window focus or CLI)")
+                inspectorInfoLabel?.stringValue = L10n.t(
+                    "仅弹 macOS 系统横幅提醒你，不自动唤醒 Agent，也不切窗口",
+                    "macOS alert for you only (does not auto-wake the Agent or switch windows)"
+                )
             }
         }
 
@@ -3195,12 +3216,170 @@ final class MainConsoleWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+// MARK: - 原生 UNUserNotificationCenter 通知中心（自带 AgentSynapse.app 图标、支持点击直达会话）
+
+final class SynapseNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = SynapseNotificationCenter()
+
+    var onOpenTask: ((String?) -> Void)?
+
+    private var hasBundle: Bool {
+        Bundle.main.bundleIdentifier != nil && Bundle.main.bundlePath.hasSuffix(".app")
+    }
+
+    func setup() {
+        guard hasBundle else { return }
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    func post(title: String, subtitle: String, body: String, taskId: String?) -> ActionResultDTO {
+        guard hasBundle else {
+            return ActionResultDTO(
+                ok: false,
+                action: "notify",
+                detail: "not_in_app_bundle",
+                app: "AgentSynapse",
+                pid: nil,
+                path: nil
+            )
+        }
+        let center = UNUserNotificationCenter.current()
+        if center.delegate == nil {
+            center.delegate = self
+        }
+
+        // 1. 检查或按需请求通知权限
+        let authSem = DispatchSemaphore(value: 0)
+        var authStatus: UNAuthorizationStatus = .notDetermined
+        center.getNotificationSettings { settings in
+            authStatus = settings.authorizationStatus
+            authSem.signal()
+        }
+        _ = authSem.wait(timeout: .now() + 3.0)
+
+        if authStatus == .notDetermined {
+            let reqSem = DispatchSemaphore(value: 0)
+            var granted = false
+            center.requestAuthorization(options: [.alert, .sound]) { ok, _ in
+                granted = ok
+                reqSem.signal()
+            }
+            let waitRes = reqSem.wait(timeout: .now() + 15.0)
+            if waitRes == .timedOut {
+                return ActionResultDTO(
+                    ok: false,
+                    action: "notify",
+                    detail: "notification_permission_prompt_timeout",
+                    app: "AgentSynapse",
+                    pid: nil,
+                    path: nil
+                )
+            }
+            if !granted {
+                return ActionResultDTO(
+                    ok: false,
+                    action: "notify",
+                    detail: "notification_permission_denied",
+                    app: "AgentSynapse",
+                    pid: nil,
+                    path: nil
+                )
+            }
+        } else if authStatus == .denied {
+            return ActionResultDTO(
+                ok: false,
+                action: "notify",
+                detail: "notification_permission_denied",
+                app: "AgentSynapse",
+                pid: nil,
+                path: nil
+            )
+        }
+
+        // 2. 投递原生系统通知
+        let content = UNMutableNotificationContent()
+        content.title = title.isEmpty ? "Agent Synapse" : title
+        if !subtitle.isEmpty {
+            content.subtitle = subtitle
+        }
+        content.body = body
+        content.sound = .default
+        if let tid = taskId, !tid.isEmpty {
+            content.userInfo = ["taskId": tid]
+        }
+
+        let req = UNNotificationRequest(
+            identifier: "synapse-\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        let addSem = DispatchSemaphore(value: 0)
+        var addError: Error?
+        center.add(req) { err in
+            addError = err
+            addSem.signal()
+        }
+        let addWait = addSem.wait(timeout: .now() + 3.0)
+        if addWait == .timedOut {
+            return ActionResultDTO(
+                ok: false,
+                action: "notify",
+                detail: "notification_add_timeout",
+                app: "AgentSynapse",
+                pid: nil,
+                path: nil
+            )
+        }
+        if let err = addError {
+            return ActionResultDTO(
+                ok: false,
+                action: "notify",
+                detail: "notification_add_failed:\(err.localizedDescription)",
+                app: "AgentSynapse",
+                pid: nil,
+                path: nil
+            )
+        }
+        return ActionResultDTO(
+            ok: true,
+            action: "notify",
+            detail: "posted",
+            app: "AgentSynapse",
+            pid: nil,
+            path: nil
+        )
+    }
+
+    // 即使 AgentSynapse.app 在前台，也强制弹出横幅并播放提示音
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    // 点击通知横幅：跳转到对应任务会话或任务监控页
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let tid = response.notification.request.content.userInfo["taskId"] as? String
+        DispatchQueue.main.async { [weak self] in
+            self?.onOpenTask?(tid)
+        }
+        completionHandler()
+    }
+}
+
 // MARK: - 菜单栏常驻与守护进程入口（含标准 macOS 窗口/视图/编辑菜单）
 
 final class SynapseAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let startHidden: Bool
     private var isMenuOpen = false
     private var lastHiddenAt: Date?
+    private var suppressBecomeActiveUntil: Date?
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private let console = MainConsoleWindowController()
@@ -3224,6 +3403,26 @@ final class SynapseAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         _ = server.start()
         guiServer = server
+
+        SynapseNotificationCenter.shared.setup()
+        SynapseNotificationCenter.shared.onOpenTask = { [weak self] taskId in
+            guard let self else { return }
+            if let tid = taskId, !tid.isEmpty, !tid.hasPrefix("send-") {
+                let tasks = DispatchTaskSummary.loadRecent(limit: 80)
+                if let hit = tasks.first(where: { $0.task == tid || $0.task.hasPrefix(tid) }) {
+                    // 点击系统通知直达目标会话：压制 macOS 激活本 App 时自动弹主窗口，并主动让出前台避免遮挡目标 App
+                    self.suppressBecomeActiveUntil = Date().addingTimeInterval(2.5)
+                    self.lastHiddenAt = Date()
+                    self.console.hideForJump()
+                    NSApp.hide(nil)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        self.console.performTaskJump(hit)
+                    }
+                    return
+                }
+            }
+            self.console.show(tab: .tasks)
+        }
 
         console.onWindowClosed = { [weak self] in
             self?.lastHiddenAt = Date()
@@ -3260,6 +3459,9 @@ final class SynapseAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let until = suppressBecomeActiveUntil, Date() < until {
+            return false
+        }
         // 点击程序坞图标 / Spotlight 再次打开时，无论是否后台启动，一律立刻呼出主窗口
         console.show()
         return true
@@ -3267,6 +3469,9 @@ final class SynapseAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     func applicationDidBecomeActive(_ notification: Notification) {
         guard !isMenuOpen else { return }
+        if let until = suppressBecomeActiveUntil, Date() < until {
+            return
+        }
         if let hidAt = lastHiddenAt, Date().timeIntervalSince(hidAt) < 0.6 {
             return
         }

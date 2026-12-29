@@ -132,24 +132,32 @@ enum AXTreeReader {
 
     /// 后台选择单窗口多会话应用（如 ZCode）侧边栏中的目标会话，不激活窗口
     @discardableResult
-    static func selectSidebarSessionInBackground(win: AXUIElement, sessionTitle: String) -> Bool {
+    static func selectSidebarSessionInBackground(win: AXUIElement, sessionTitle: String, allowClickFallback: Bool = false) -> Bool {
         let wanted = sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !wanted.isEmpty else { return false }
         let winFrame = frameAttr(win)
         let sidebarMaxX = (winFrame?.x ?? 0) + 380.0
         var matchedElem: AXUIElement?
+        var matchedFrame: RectDTO?
         var visited = 0
 
         func walk(_ elem: AXUIElement, depth: Int) {
             guard matchedElem == nil, depth <= 48, visited < 20000 else { return }
             visited += 1
-            let title = stringAttr(elem, kAXTitleAttribute) ?? ""
-            let val = stringAttr(elem, kAXValueAttribute) ?? ""
-            let desc = stringAttr(elem, kAXDescriptionAttribute) ?? ""
-            let hitText = [title, val, desc].contains { !$0.isEmpty && $0.localizedCaseInsensitiveContains(wanted) }
-            if hitText, let f = frameAttr(elem), f.x <= sidebarMaxX, f.width >= 20, f.height >= 10 {
-                matchedElem = elem
-                return
+            let role = stringAttr(elem, kAXRoleAttribute) ?? ""
+            if role != "AXWindow" && role != "AXWebArea" {
+                let title = stringAttr(elem, kAXTitleAttribute) ?? ""
+                let val = stringAttr(elem, kAXValueAttribute) ?? ""
+                let desc = stringAttr(elem, kAXDescriptionAttribute) ?? ""
+                let hitText = [title, val, desc].contains { !$0.isEmpty && $0.localizedCaseInsensitiveContains(wanted) }
+                if hitText, let f = frameAttr(elem),
+                   f.x <= sidebarMaxX,
+                   f.width >= 20, f.width <= 420,
+                   f.height >= 10, f.height <= 90 {
+                    matchedElem = elem
+                    matchedFrame = f
+                    return
+                }
             }
             for child in childrenOf(elem) {
                 walk(child, depth: depth + 1)
@@ -159,12 +167,14 @@ enum AXTreeReader {
         walk(win, depth: 0)
         guard let elem = matchedElem else { return false }
         // 尝试对命中元素或其最近的可点击父节点执行 AXPress
+        var pressed = false
         var cur: AXUIElement? = elem
         for _ in 0..<4 {
             guard let node = cur else { break }
             if AXUIElementPerformAction(node, kAXPressAction as CFString) == .success {
                 usleep(280_000)
-                return true
+                pressed = true
+                break
             }
             var parentRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parentRef) == .success, let p = parentRef {
@@ -173,7 +183,20 @@ enum AXTreeReader {
                 break
             }
         }
-        return false
+
+        // 前台显式跳转模式（jump-session）：部分 Electron/React 侧边栏（如 Antigravity）对 AXPress 返回成功但不触发路由切换，
+        // 若窗口标题仍未切到目标会话，则补一次命中行中心的真实点击
+        if allowClickFallback, let f = matchedFrame {
+            let curTitle = stringAttr(win, kAXTitleAttribute) ?? ""
+            if !pressed || !curTitle.localizedCaseInsensitiveContains(wanted) {
+                let cx = Double(f.x) + Double(f.width) / 2.0
+                let cy = Double(f.y) + Double(f.height) / 2.0
+                _ = DesktopActor.click(x: cx, y: cy, right: false, doubleClick: false)
+                usleep(250_000)
+                return true
+            }
+        }
+        return pressed
     }
 
     /// 智能后台发送（默认严格零抢焦点；若 React/Chromium 拒绝无焦点键盘事件且 allowFlash=true，则自动等空闲闪切 ~0.25s 发送并立即还原用户原前台窗口）：
@@ -425,7 +448,8 @@ enum AXTreeReader {
             }
         }
 
-        let focusRes = DesktopActor.focus(appName: appName, pid: nil, titleContains: sessionTitle)
+        // 先仅按应用名激活主窗口（绝不因当前激活的是其他会话而提前返回 window_title_not_matched，否则永远走不到下方侧边栏切换）
+        let focusRes = DesktopActor.focus(appName: appName, pid: nil, titleContains: nil)
         guard focusRes.ok, let pid = focusRes.pid else { return focusRes }
         guard let wanted = sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !wanted.isEmpty else {
             return focusRes
@@ -448,8 +472,8 @@ enum AXTreeReader {
             }
         }
 
-        // 单窗口多会话应用（如 ZCode）：在左侧边栏匹配会话标题并触发点击切换
-        if selectSidebarSessionInBackground(win: win, sessionTitle: wanted) {
+        // 单窗口多会话应用（如 Antigravity / ZCode / Codex）：在左侧边栏匹配会话标题并触发点击切换
+        if selectSidebarSessionInBackground(win: win, sessionTitle: wanted, allowClickFallback: true) {
             return ActionResultDTO(ok: true, action: "jump-session", detail: "ax_pressed_sidebar_session", app: appName, pid: pid, path: nil)
         }
 

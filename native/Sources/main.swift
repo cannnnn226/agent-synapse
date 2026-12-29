@@ -220,6 +220,14 @@ enum CommandDispatcher {
             let res = AXTreeReader.openTerminalNewTabAndRun(appName: app, command: cmd)
             return GUIRPCResponse(exitCode: res.ok ? 0 : 1, stdout: encodeJSON(res))
 
+        case "notify":
+            let title = flagValue(args, "--title", "-t") ?? "Agent Synapse"
+            let subtitle = flagValue(args, "--subtitle", "-s") ?? ""
+            let body = flagValue(args, "--body", "-b") ?? ""
+            let taskId = flagValue(args, "--task")
+            let res = SynapseNotificationCenter.shared.post(title: title, subtitle: subtitle, body: body, taskId: taskId)
+            return GUIRPCResponse(exitCode: res.ok ? 0 : 1, stdout: encodeJSON(res))
+
         default:
             let err = ActionResultDTO(ok: false, action: command, detail: "unknown_command", app: nil, pid: nil, path: nil)
             return GUIRPCResponse(exitCode: 2, stdout: encodeJSON(err))

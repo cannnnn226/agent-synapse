@@ -120,8 +120,8 @@ final class GUIServer {
                 Self.writeAndClose(clientFD, response: GUIRPCResponse(exitCode: 2, stdout: "{\"error\":\"invalid_rpc\"}\n"))
                 return
             }
-            // wait-idle / terminal-run / jump-session 可能阻塞数秒，放到后台线程跑，避免卡住主线程菜单栏；其余 AppKit/AX 命令在主线程执行
-            if let first = req.args.first, ["wait-idle", "terminal-run", "jump-session"].contains(first) {
+            // wait-idle / terminal-run / jump-session / notify 可能等待回调，放到后台线程跑，避免卡住或死锁主线程
+            if let first = req.args.first, ["wait-idle", "terminal-run", "jump-session", "notify"].contains(first) {
                 let resp = self.handler(req.args)
                 Self.writeAndClose(clientFD, response: resp)
             } else {
