@@ -60,6 +60,22 @@ def tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "synapse_send",
+            "description": "向指定可见 Agent 会话单向发送消息或通知（不启动后台监听闭环；Codex 走原生队列，桌面 App 自动按会话标题强校验并在空闲时温和微闪发送且立刻还原原窗口）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "目标会话 <agent>:<session>（如 agy:<convId> / zcode:<sessId> / codex:<threadId>）"},
+                    "text": {"type": "string", "description": "要发送的消息或通知正文"},
+                    "mode": {"type": "string", "enum": ["auto", "app", "tui", "cli", "notify"], "default": "auto"},
+                    "app": {"type": "string", "description": "可选：显式指定目标桌面 App 或终端名称"},
+                    "window": {"type": "string", "description": "可选：显式指定目标窗口标题过滤"},
+                    "minIdleSeconds": {"type": "number", "description": "可选：键鼠空闲避让阈值（秒）"},
+                },
+                "required": ["to", "text"],
+            },
+        },
+        {
             "name": "synapse_prepare",
             "description": "为封闭可见桌面窗口（如 ZCode / Antigravity 可见会话）登记派单任务并生成防注入追踪标记。",
             "inputSchema": {
@@ -212,6 +228,15 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
         return bus.result_of(str(args["task"]), caller_spec=args.get("from"))
     if name == "synapse_list":
         return bus.list_tasks(limit=int(args.get("limit", 20)))
+    if name == "synapse_send":
+        return bus.send_message(
+            target_spec=str(args["to"]),
+            text=str(args["text"]),
+            mode=str(args.get("mode") or "auto"),
+            app_name=args.get("app"),
+            window_title=args.get("window"),
+            min_idle_seconds=args.get("minIdleSeconds"),
+        )
     if name == "synapse_cancel":
         return bus.cancel_task(str(args["task"]))
     if name == "synapse_wake_retry":

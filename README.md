@@ -224,7 +224,7 @@ Synapse 默认在后台自动滚动清理超过 **14 天** 或超出 **200 条**
 
 ```bash
 synapse prune --dry-run                    # 预览可清理项
-synapse prune --days 7 --keep 100          # 按自定义策略清理
+synapse prune --days 7 --max-count 100     # 按自定义策略清理
 ```
 
 ---

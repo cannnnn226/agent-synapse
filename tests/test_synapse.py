@@ -876,6 +876,90 @@ for line in sys.stdin:
             retry_res = bus.wake_retry(tid)
         self.assertEqual(retry_res["status"], "woken")
 
+    def test_barrier_group_wake_retry_preserves_full_group_notice(self) -> None:
+        """Barrier 组汇聚首次回传退避后，wake_retry 必须重新发送包含全部组员的汇总通知，绝不遗漏第一项。"""
+        from unittest.mock import patch
+
+        t1 = "1" * 32
+        t2 = "2" * 32
+        gid = "barrier-retry-g1"
+        gdir = bus.group_folder(gid)
+        bus.groups_root().mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(bus.groups_root(), 0o700)
+        gdir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(gdir, 0o700)
+        gdata = {
+            "groupId": gid,
+            "groupSize": 2,
+            "woken": True,
+            "tasks": {
+                t1: {"target": "zcode:sess_1", "status": "done", "event": "stop", "replySequence": 1},
+                t2: {"target": "codex:thread_2", "status": "done", "event": "stop", "replySequence": 1},
+            },
+        }
+        (gdir / "group.json").write_text(json.dumps(gdata), encoding="utf-8")
+
+        bus.dispatches_root().mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(bus.dispatches_root(), 0o700)
+        tdir = bus.dispatches_root() / t2
+        tdir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(tdir, 0o700)
+        rec = {
+            "task": t2,
+            "mode": "protocol",
+            "protocol": "agent-synapse-v1",
+            "callerAgent": "agy",
+            "callerSession": "conv-lead",
+            "targetAgent": "codex",
+            "targetSession": "thread_2",
+            "groupId": gid,
+            "groupSize": 2,
+            "status": "deferred_busy",
+            "wakeMode": "app",
+            "resolvedWakeMode": "app",
+            "callerApp": "Antigravity",
+            "binding": {"anchor": 0, "transport": "cli"},
+            "event": "stop",
+            "replySequence": 1,
+            "updatedAt": int(time.time()),
+        }
+        tf = tdir / "task.json"
+        tf.write_text(json.dumps(rec), encoding="utf-8")
+        os.chmod(tf, 0o600)
+
+        sent_messages: list[str] = []
+
+        def fake_wake(task_obj, msg: str):
+            sent_messages.append(msg)
+            return {"status": "woken", "wakeChannel": "app"}
+
+        with patch.object(adapters, "wake_caller", side_effect=fake_wake):
+            res = bus.wake_retry(t2)
+
+        self.assertEqual(res["status"], "woken")
+        self.assertEqual(len(sent_messages), 1)
+        self.assertIn(gid, sent_messages[0])
+        self.assertIn(t1[:8], sent_messages[0])
+        self.assertIn(t2[:8], sent_messages[0])
+
+    def test_synapse_send_one_way_delivery_via_mcp(self) -> None:
+        """验证 MCP synapse_send 单向发送工具：直接复用安全投递闸门，不创建多余派单监听目录。"""
+        from unittest.mock import patch
+        from synapse import mcp_server
+
+        with patch.object(adapters, "wake_caller", return_value={"status": "woken", "wakeChannel": "app_gentle_flash"}) as mock_wake:
+            res = mcp_server.dispatch_tool(
+                "synapse_send",
+                {"to": "agy:conv-target-1", "text": "Evaluation report ready", "mode": "app", "window": "Demo"},
+            )
+        self.assertEqual(res["status"], "woken")
+        self.assertEqual(res["to"], "agy:conv-target-1")
+        self.assertEqual(res["wakeChannel"], "app_gentle_flash")
+        self.assertTrue(mock_wake.called)
+        called_task, called_msg = mock_wake.call_args[0]
+        self.assertEqual(called_task["callerWindow"], "Demo")
+        self.assertEqual(called_msg, "Evaluation report ready")
+
 
 if __name__ == "__main__":
     unittest.main()

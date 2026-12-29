@@ -457,13 +457,69 @@ def cancel_task(key: str) -> dict[str, Any]:
         return public_view(task)
 
 
+def send_message(
+    target_spec: str,
+    text: str,
+    *,
+    mode: str = "auto",
+    app_name: Optional[str] = None,
+    window_title: Optional[str] = None,
+    min_idle_seconds: Optional[float] = None,
+) -> dict[str, Any]:
+    """向指定 Agent 会话发送一条单向消息或通知（不启动后台监听闭环，复用全部空闲/草稿/错窗硬闸门）。"""
+    clean_text = (text or "").strip()
+    if not clean_text:
+        raise ValueError("empty_message")
+    allowed = adapters.REGISTRY.names()
+    target_agent, target_session = protocol.parse_endpoint(target_spec, allowed)
+    user_cfg = cfg_mod.load_config()
+    eff_min_idle = user_cfg["minIdleSeconds"] if min_idle_seconds is None else max(0.0, float(min_idle_seconds))
+    eff_idle_timeout = float(user_cfg.get("idleTimeoutSeconds", 12.0))
+    resolved_mode = adapters.resolve_wake_mode(target_agent, mode, app_name, cfg=user_cfg)
+    desc: dict[str, Any] = {
+        "task": f"send-{uuid.uuid4().hex[:12]}",
+        "callerAgent": target_agent,
+        "callerSession": target_session,
+        "targetAgent": target_agent,
+        "targetSession": target_session,
+        "wakeMode": mode,
+        "resolvedWakeMode": resolved_mode,
+        "callerApp": cfg_mod.effective_app_name(target_agent, app_name, cfg=user_cfg),
+        "callerWindow": window_title or "",
+        "callerSendKey": "return",
+        "minIdleSeconds": eff_min_idle,
+        "idleTimeoutSeconds": eff_idle_timeout,
+    }
+    receipt = adapters.wake_caller(desc, clean_text)
+    return {
+        "to": f"{target_agent}:{target_session}",
+        "resolvedMode": resolved_mode,
+        **receipt,
+    }
+
+
 def wake_retry(key: str) -> dict[str, Any]:
-    """针对因用户忙碌(deferred_busy)或草稿保护(deferred_draft)退避的任务重新尝试唤醒。"""
+    """针对因用户忙碌(deferred_busy)、草稿保护(deferred_draft)或窗口未匹配(deferred_window_mismatch)退避的任务重新尝试唤醒。
+    若该任务属于已完成汇聚的 Barrier 任务组，自动重新渲染整组汇总通知，防止遗漏同组其他任务。
+    """
     with locked(task_folder(key)):
         task = load_task(key)
         if task["status"] not in {"deferred_busy", "deferred_draft", "deferred_window_mismatch", "not_queued"}:
             raise ValueError("task_not_retryable")
-        return _deliver_wake(task)
+        custom_msg: Optional[str] = None
+        gid = task.get("groupId")
+        if gid:
+            gfile = group_folder(gid) / "group.json"
+            if gfile.is_file():
+                try:
+                    gdata = json.loads(gfile.read_text(encoding="utf-8"))
+                    tasks_map = gdata.get("tasks") if isinstance(gdata.get("tasks"), dict) else {}
+                    done_count = sum(1 for v in tasks_map.values() if isinstance(v, dict) and v.get("status") == "done")
+                    if done_count >= int(gdata.get("groupSize") or 0) > 0:
+                        custom_msg = _render_group_notice(gdata)
+                except Exception:
+                    custom_msg = None
+        return _deliver_wake(task, custom_message=custom_msg)
 
 
 def result_of(key: str, caller_spec: Optional[str] = None) -> dict[str, Any]:

@@ -13,6 +13,7 @@ When the `agent-synapse` MCP server is connected, prefer calling its native tool
 
 - `synapse_agents`: inspect available local agents, wake channels, and runtimes.
 - `synapse_run`: zero-permission direct dispatch via native CLI or ACP (no macOS Accessibility permissions needed).
+- `synapse_send`: one-way safe message/notification delivery to an existing visible session (`<agent>:<session>`) without starting a watcher loop (enforces idle guard, draft check, session-title verification, and auto-restores focus on Electron apps).
 - `synapse_prepare` → send message to target visible window → `synapse_confirm`: attach 6-state background watcher (`pending → working → stop/error/interrupted/needs_input`) and wake the caller gently when done.
 - `synapse_status` / `synapse_list`: check task progress without polling in a tight loop.
 - `synapse_result`: verify dispatch integrity (`anchor` + `sha256` + `replySequence`) and read the final reply text safely.

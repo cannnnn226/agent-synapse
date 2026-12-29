@@ -69,6 +69,14 @@ def main(argv: list[str] | None = None) -> Any:
     p_run.add_argument("--group-size", type=int, default=None, help="Barrier 组总数")
     p_run.add_argument("--background", action="store_true", help="后台异步执行并在完成后唤醒")
 
+    p_send = sub.add_parser("send", help="向指定 Agent 会话单向发送消息/通知（不启动监听，复用防误投与草稿护栏）")
+    p_send.add_argument("--to", dest="target", required=True, help="目标 <agent>:<session>")
+    p_send.add_argument("--text", default=None, help="消息正文（省略时从 stdin 读取）")
+    p_send.add_argument("--mode", default="auto", choices=bus.WAKE_MODES, help="投递方式：auto/app/tui/cli/notify")
+    p_send.add_argument("--app", default=None, help="可选：目标桌面 App 或终端名称")
+    p_send.add_argument("--window", default=None, help="可选：目标窗口标题过滤")
+    p_send.add_argument("--min-idle", type=float, default=None, help="可选：键鼠空闲避让阈值（秒）")
+
     p_prep = sub.add_parser("prepare", help="登记一条跨 Agent（含自调）派单任务")
     p_prep.add_argument("--from", dest="caller", default="auto", help="发起方 <agent>:<session> 或 auto")
     p_prep.add_argument("--to", dest="target", required=True, help="目标方 <agent>:<session>")
@@ -147,13 +155,18 @@ def main(argv: list[str] | None = None) -> Any:
 
     p_int = sub.add_parser("integrate", help="一键自动接入本机已装 Agent 宿主（非破坏性写入 MCP + 独立 Skill，免外部桥接）")
     p_int.add_argument("int_action", nargs="?", default="status", choices=("status", "apply", "remove"), help="status(查看) | apply(一键接入) | remove(一键移除)")
-    p_int.add_argument("--host", default="all", choices=("all", "agy", "codex", "claude", "zcode"), help="目标宿主（默认全部已装宿主）")
+    p_int.add_argument(
+        "--host",
+        default="all",
+        choices=("all", "agy", "codex", "claude", "zcode", "opencode", "gemini", "cursor", "windsurf"),
+        help="目标宿主（默认全部已装宿主）",
+    )
     p_int.add_argument("--mcp-only", action="store_true", help="仅写入 MCP 配置，不写 Skill")
     p_int.add_argument("--force-skill", action="store_true", help="即使已有 agent-orchestrator 桥接也额外写入独立 agent-synapse Skill")
 
     p_prune = sub.add_parser("prune", help="清理过期/超量历史派单与临时日志（自动保护运行中与待重试任务）")
     p_prune.add_argument("--days", type=int, default=None, help="保留天数（默认读 config.json 的 retentionDays=14）")
-    p_prune.add_argument("--max-count", type=int, default=None, help="最多保留历史条数（默认 maxDispatches=200）")
+    p_prune.add_argument("--max-count", "--keep", dest="max_count", type=int, default=None, help="最多保留历史条数（默认 maxDispatches=200）")
     p_prune.add_argument("--all-completed", action="store_true", help="清空全部已结束的历史派单（保留运行中/待重试）")
     p_prune.add_argument("--archived-only", action="store_true", help="仅清空已归档的历史派单")
     p_prune.add_argument("--dry-run", action="store_true", help="仅预览可清理数量，不实际删除")
@@ -173,6 +186,16 @@ def main(argv: list[str] | None = None) -> Any:
             group_id=args.group,
             group_size=args.group_size,
             background=args.background,
+        )
+    if args.action == "send":
+        msg_text = args.text if args.text is not None else sys.stdin.read()
+        return bus.send_message(
+            target_spec=args.target,
+            text=msg_text,
+            mode=args.mode,
+            app_name=args.app,
+            window_title=args.window,
+            min_idle_seconds=args.min_idle,
         )
     if args.action == "prepare":
         return bus.prepare(
