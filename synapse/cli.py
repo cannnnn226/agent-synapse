@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Agent Synapse 统一 CLI 入口（神经总线命令 + 桌面手脚透传）。"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from typing import Any
+
+from . import __version__, acp_client, adapters, bus, config as cfg_mod, integrate, mcp_server
+
+
+def _pass_to_gui(gui_args: list[str]) -> int:
+    gui_bin = adapters.find_gui_bin()
+    if not gui_bin:
+        print(json.dumps({"error": "missing_synapse_gui"}), file=sys.stderr)
+        return 1
+    proc = subprocess.run([gui_bin, *gui_args])
+    return proc.returncode
+
+
+def _normalize_cmd_tokens(tokens: list[str] | None) -> list[str] | None:
+    if not tokens:
+        return None
+    if len(tokens) == 1 and any(ch.isspace() for ch in tokens[0]):
+        parsed = shlex.split(tokens[0])
+        return parsed or tokens
+    return tokens
+
+
+def main(argv: list[str] | None = None) -> Any:
+    raw = list(sys.argv[1:] if argv is None else argv)
+
+    if len(raw) == 2 and raw[0] == "_watch":
+        bus.watch(raw[1])
+        return None
+
+    if len(raw) == 2 and raw[0] == "_run_protocol":
+        bus.run_protocol_worker(raw[1])
+        return None
+
+    if raw and raw[0] == "mcp":
+        sys.exit(mcp_server.serve_stdio())
+
+    if raw and raw[0] == "gui":
+        sys.exit(_pass_to_gui(raw[1:]))
+
+    parser = argparse.ArgumentParser(
+        prog="synapse",
+        description="Agent Synapse — 跨所有本机 AI Agent 的全可见神经总线与温和桌面操控引擎",
+    )
+    parser.add_argument("--version", action="version", version=f"agent-synapse {__version__}")
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_run = sub.add_parser("run", help="零权限协议优先派单（ACP JSON-RPC / acpx / 原生 CLI，无需 App 或系统权限）")
+    p_run.add_argument("--to", dest="target", required=True, help="目标 Agent（如 codex / claude / opencode / gemini / <agent>:<session>）")
+    p_run.add_argument("--from", dest="caller", default="auto", help="发起方 <agent>:<session> 或 auto")
+    p_run.add_argument("--prompt", default=None, help="任务正文（省略时从 stdin 读取）")
+    p_run.add_argument("--transport", default="auto", choices=("auto", "acp", "cli", "acpx"), help="协议传输通道")
+    p_run.add_argument("--acp-cmd", nargs="+", default=None, help="自定义 ACP Server 命令（如 python3 my_acp.py）")
+    p_run.add_argument("--cwd", default=None, help="工作目录")
+    p_run.add_argument("--timeout", type=float, default=180.0, help="超时秒数")
+    p_run.add_argument("--wake-mode", default="notify", choices=bus.WAKE_MODES, help="后台异步模式完成后的唤醒方式")
+    p_run.add_argument("--group", default=None, help="可选：并行汇聚 Barrier 任务组 ID")
+    p_run.add_argument("--group-size", type=int, default=None, help="Barrier 组总数")
+    p_run.add_argument("--background", action="store_true", help="后台异步执行并在完成后唤醒")
+
+    p_prep = sub.add_parser("prepare", help="登记一条跨 Agent（含自调）派单任务")
+    p_prep.add_argument("--from", dest="caller", default="auto", help="发起方 <agent>:<session> 或 auto")
+    p_prep.add_argument("--to", dest="target", required=True, help="目标方 <agent>:<session>")
+    p_prep.add_argument("--wake-mode", default="auto", choices=bus.WAKE_MODES, help="回传唤醒方式：auto(读配置)/app/cli/notify")
+    p_prep.add_argument("--caller-app", default=None, help="发起方可见窗口 App 名（如 Antigravity/ZCode/Terminal）")
+    p_prep.add_argument("--caller-window", default=None, help="发起方窗口标题子串")
+    p_prep.add_argument("--caller-input-xy", default=None, help="可选：桌面回传唤醒前点击的输入框坐标 x,y")
+    p_prep.add_argument("--caller-send-key", default="return", help="桌面回传发送快捷键（默认 return）")
+    p_prep.add_argument("--min-idle", type=float, default=None, help="桌面回传前要求的键鼠最小空闲秒数（默认读配置 2.0）")
+    p_prep.add_argument("--idle-timeout", type=float, default=None, help="等待键鼠空闲的最长秒数（默认读配置 12.0）")
+    p_prep.add_argument("--stall-timeout", type=float, default=None, help="可选：目标长时间无活动告警秒数（触发 needs_input）")
+    p_prep.add_argument("--group", default=None, help="可选：并行汇聚 Barrier 任务组 ID")
+    p_prep.add_argument("--group-size", type=int, default=None, help="并行汇聚任务组总数（需与 --group 同用）")
+    p_prep.add_argument("--depth", type=int, default=0, help="当前派单深度（防死循环，最大 2）")
+
+    p_conf = sub.add_parser("confirm", help="核验已发送消息并启动后台 kqueue 零轮询监听")
+    p_conf.add_argument("task")
+    p_conf.add_argument("--from", dest="caller", default=None)
+    p_conf.add_argument("--no-launch", action="store_true")
+
+    p_stat = sub.add_parser("status", help="查看任务状态与 6 态进展")
+    p_stat.add_argument("task")
+
+    p_gstat = sub.add_parser("group-status", help="查看并行汇聚 Barrier 组状态")
+    p_gstat.add_argument("group")
+
+    p_res = sub.add_parser("result", help="按回执只读二次校验并提取目标最终回复正文")
+    p_res.add_argument("task")
+    p_res.add_argument("--from", dest="caller", default=None)
+
+    p_retry = sub.add_parser("wake-retry", help="对因忙碌或草稿退避的任务重新尝试唤醒")
+    p_retry.add_argument("task")
+
+    p_can = sub.add_parser("cancel", help="取消任务监听并卸载一次性 launchd 服务")
+    p_can.add_argument("task")
+
+    p_arch = sub.add_parser("archive", help="将已结束派单软归档（可随时恢复）")
+    p_arch.add_argument("task")
+
+    p_unarch = sub.add_parser("unarchive", help="将已归档派单恢复回活跃列表")
+    p_unarch.add_argument("task")
+
+    p_list = sub.add_parser("list", help="列出近期任务")
+    p_list.add_argument("--limit", type=int, default=20)
+
+    sub.add_parser("agents", help="列出已注册的全部 Agent 适配器与当前生效唤醒方式")
+
+    p_cfg = sub.add_parser("config", help="查看或自定义各 Agent 的本机交互/回传方式（app/cli/acp/notify）与目标窗口 App")
+    cfg_sub = p_cfg.add_subparsers(dest="cfg_action", required=True)
+    cfg_sub.add_parser("show", help="查看当前配置")
+    p_set = cfg_sub.add_parser("set", help="一站式配置单个或全部 Agent 的本机使用方式（无界面首选）")
+    p_set.add_argument("--agent", required=True, help="agy | codex | zcode | claude | all")
+    p_set.add_argument("--mode", default=None, choices=cfg_mod.CANONICAL_MODES, help="app | tui | cli | acp | notify | auto")
+    p_set.add_argument("--app", default=None, help="可选：绑定专属桌面 App 名称（如 Antigravity / ZCode / ChatGPT / Claude）")
+    p_set.add_argument("--terminal", default=None, help="可选：绑定终端 TUI 宿主名称（如 Terminal / Wave / iTerm）")
+    p_set.add_argument("--acp-cmd", nargs="+", default=None, help="可选：绑定 ACP Server 命令")
+    p_set_wake = cfg_sub.add_parser("set-wake", help="设置单个或全部 Agent 的默认唤醒方式")
+    p_set_wake.add_argument("--agent", required=True, help="agy | codex | zcode | claude | all")
+    p_set_wake.add_argument("--mode", required=True, choices=bus.WAKE_MODES + ("acp",), help="app | tui | cli | acp | notify | auto")
+    p_set_app = cfg_sub.add_parser("set-app", help="设置 Agent 对应的专属桌面 App 名称")
+    p_set_app.add_argument("--agent", required=True, help="agy | codex | zcode | claude")
+    p_set_app.add_argument("--app", required=True, help="如 Antigravity / ZCode / ChatGPT / Claude")
+    p_set_term = cfg_sub.add_parser("set-terminal", help="设置 Agent 在终端 TUI 模式下绑定的终端窗口 App")
+    p_set_term.add_argument("--agent", required=True, help="codex | claude")
+    p_set_term.add_argument("--terminal", required=True, help="如 Terminal / Wave / iTerm / Warp / Ghostty")
+    p_set_lang = cfg_sub.add_parser("set-lang", help="设置控制台语言（zh | en | auto）")
+    p_set_lang.add_argument("language", choices=cfg_mod.CANONICAL_LANGS, help="zh | en | auto")
+    p_set_acp = cfg_sub.add_parser("set-acp", help="为指定 Agent 绑定 ACP Server 启动命令（免 App、免桌面权限）")
+    p_set_acp.add_argument("--agent", required=True, help="Agent 名称（如 claude / codex / opencode / custom）")
+    p_set_acp.add_argument("--cmd", nargs="+", required=True, help="ACP Server 命令及参数")
+    cfg_sub.add_parser("reset", help="恢复内置默认配置")
+
+    p_setup = sub.add_parser("setup", help="无界面终端配置向导 / 体检（--doctor） / 输出 MCP 配置片段（--mcp-snippet）")
+    p_setup.add_argument("--doctor", action="store_true", help="非交互体检：输出各 Agent 通道、零权限能力与桌面权限状态")
+    p_setup.add_argument("--mcp-snippet", action="store_true", help="输出可直接粘贴进任意宿主 mcp_config.json 的配置片段")
+
+    p_int = sub.add_parser("integrate", help="一键自动接入本机已装 Agent 宿主（非破坏性写入 MCP + 独立 Skill，免外部桥接）")
+    p_int.add_argument("int_action", nargs="?", default="status", choices=("status", "apply", "remove"), help="status(查看) | apply(一键接入) | remove(一键移除)")
+    p_int.add_argument("--host", default="all", choices=("all", "agy", "codex", "claude", "zcode"), help="目标宿主（默认全部已装宿主）")
+    p_int.add_argument("--mcp-only", action="store_true", help="仅写入 MCP 配置，不写 Skill")
+    p_int.add_argument("--force-skill", action="store_true", help="即使已有 agent-orchestrator 桥接也额外写入独立 agent-synapse Skill")
+
+    p_prune = sub.add_parser("prune", help="清理过期/超量历史派单与临时日志（自动保护运行中与待重试任务）")
+    p_prune.add_argument("--days", type=int, default=None, help="保留天数（默认读 config.json 的 retentionDays=14）")
+    p_prune.add_argument("--max-count", type=int, default=None, help="最多保留历史条数（默认 maxDispatches=200）")
+    p_prune.add_argument("--all-completed", action="store_true", help="清空全部已结束的历史派单（保留运行中/待重试）")
+    p_prune.add_argument("--archived-only", action="store_true", help="仅清空已归档的历史派单")
+    p_prune.add_argument("--dry-run", action="store_true", help="仅预览可清理数量，不实际删除")
+
+    args = parser.parse_args(raw)
+    if args.action == "run":
+        prompt_text = args.prompt if args.prompt is not None else sys.stdin.read()
+        return bus.run_protocol_dispatch(
+            target_spec=args.target,
+            prompt=prompt_text,
+            caller_spec=args.caller,
+            transport=args.transport,
+            acp_cmd=_normalize_cmd_tokens(args.acp_cmd),
+            cwd=args.cwd,
+            timeout=args.timeout,
+            wake_mode=args.wake_mode,
+            group_id=args.group,
+            group_size=args.group_size,
+            background=args.background,
+        )
+    if args.action == "prepare":
+        return bus.prepare(
+            caller_spec=args.caller,
+            target_spec=args.target,
+            body=sys.stdin.read(),
+            wake_mode=args.wake_mode,
+            caller_app=args.caller_app,
+            caller_window=args.caller_window,
+            caller_input_xy=args.caller_input_xy,
+            caller_send_key=args.caller_send_key,
+            min_idle_seconds=args.min_idle,
+            idle_timeout_seconds=args.idle_timeout,
+            stall_timeout=args.stall_timeout,
+            group_id=args.group,
+            group_size=args.group_size,
+            depth=args.depth,
+        )
+    if args.action == "confirm":
+        return bus.confirm(args.task, caller_spec=args.caller, no_launch=args.no_launch)
+    if args.action == "status":
+        return bus.status_of(args.task)
+    if args.action == "group-status":
+        return bus.group_status(args.group)
+    if args.action == "result":
+        return bus.result_of(args.task, caller_spec=args.caller)
+    if args.action == "wake-retry":
+        return bus.wake_retry(args.task)
+    if args.action == "cancel":
+        return bus.cancel_task(args.task)
+    if args.action == "archive":
+        return bus.archive_task(args.task)
+    if args.action == "unarchive":
+        return bus.unarchive_task(args.task)
+    if args.action == "list":
+        return bus.list_tasks(limit=args.limit)
+    if args.action == "agents":
+        return {
+            "adapters": adapters.REGISTRY.describe(),
+            "protocolRuntimes": acp_client.detect_protocol_runtimes(),
+        }
+    if args.action == "config":
+        if args.cfg_action == "show":
+            return cfg_mod.load_config()
+        if args.cfg_action == "set":
+            return cfg_mod.set_agent_profile(args.agent, mode=args.mode, app_name=args.app, terminal_name=args.terminal, acp_cmd=_normalize_cmd_tokens(args.acp_cmd))
+        if args.cfg_action == "set-wake":
+            return cfg_mod.set_wake_mode(args.agent, args.mode)
+        if args.cfg_action == "set-app":
+            return cfg_mod.set_agent_app(args.agent, args.app)
+        if args.cfg_action == "set-terminal":
+            return cfg_mod.set_agent_terminal(args.agent, args.terminal)
+        if args.cfg_action == "set-lang":
+            return cfg_mod.set_language(args.language)
+        if args.cfg_action == "set-acp":
+            return cfg_mod.set_acp_command(args.agent, _normalize_cmd_tokens(args.cmd) or [])
+        if args.cfg_action == "reset":
+            return cfg_mod.reset_config()
+    if args.action == "setup":
+        return _handle_setup(doctor=args.doctor, mcp_snippet=args.mcp_snippet)
+    if args.action == "integrate":
+        if args.int_action == "apply":
+            return integrate.apply(host=args.host, mcp_only=args.mcp_only, force_skill=args.force_skill)
+        if args.int_action == "remove":
+            return integrate.remove(host=args.host)
+        return integrate.status()
+    if args.action == "prune":
+        return bus.prune_old_records(
+            retention_days=args.days,
+            max_dispatches=args.max_count,
+            dry_run=args.dry_run,
+            all_completed=args.all_completed,
+            archived_only=args.archived_only,
+        )
+    raise ValueError("unknown_action")
+
+
+def _handle_setup(doctor: bool = False, mcp_snippet: bool = False) -> Any:
+    if mcp_snippet:
+        return {
+            "mcpServers": {
+                "agent-synapse": {
+                    "command": "synapse",
+                    "args": ["mcp"],
+                }
+            }
+        }
+    cfg = cfg_mod.load_config()
+    runtimes = acp_client.detect_protocol_runtimes(cfg)
+    gui_bin = adapters.find_gui_bin()
+    gui_perms: dict[str, Any] = {"installed": bool(gui_bin), "ready": False}
+    if gui_bin:
+        try:
+            r = subprocess.run([gui_bin, "check-permissions"], capture_output=True, text=True, timeout=5)
+            if r.stdout.strip().startswith("{"):
+                parsed = json.loads(r.stdout)
+                gui_perms.update(parsed)
+        except Exception:
+            pass
+    report = {
+        "configPath": str(cfg_mod.config_path()),
+        "config": cfg,
+        "protocolRuntimes": runtimes,
+        "desktopBridge": gui_perms,
+        "headlessManagement": {
+            "cli": "synapse config set --agent <agy|codex|zcode|claude|all> --mode <cli|app|acp|notify> [--app <AppName>]",
+            "mcp": "Call MCP tool `synapse_config` (action='set-wake' / 'set-app' / 'set-acp')",
+            "interactive": "synapse setup",
+        },
+    }
+    if doctor or not sys.stdin.isatty():
+        return report
+
+    print("=== Agent Synapse 无界面终端配置向导 ===")
+    print(f"配置文件：{cfg_mod.config_path()}（与菜单栏/控制台 App 与 MCP 实时共享）\n")
+    for agent in ("agy", "codex", "zcode", "claude"):
+        cur_mode = cfg["agentWakeModes"].get(agent, "app")
+        cur_app = cfg["agentApps"].get(agent, "")
+        supports_cli = agent in cfg_mod.CLI_CAPABLE_AGENTS
+        choices = "app / cli / acp / notify" if supports_cli else "app / notify"
+        raw = input(f"[{agent}] 当前={cur_mode} (App={cur_app}) | 输入新模式 ({choices})，回车保持不变: ").strip().lower()
+        if raw:
+            cfg = cfg_mod.set_agent_profile(agent, mode=raw)
+        if cfg["agentWakeModes"].get(agent) == "app":
+            app_in = input(f"  [{agent}] 目标桌面 App 名称 (当前={cur_app}，回车保持不变): ").strip()
+            if app_in:
+                cfg = cfg_mod.set_agent_app(agent, app_in)
+    print("\n✓ 已保存配置：")
+    return cfg
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        out = main()
+        if out is not None:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+    except Exception as error:
+        reason = str(error) if isinstance(error, (ValueError, RuntimeError, PermissionError)) else ""
+        print(
+            json.dumps({"error": reason if re.fullmatch("[a-z0-9_]+", reason) else type(error).__name__}),
+            file=sys.stderr,
+        )
+        sys.exit(1)
