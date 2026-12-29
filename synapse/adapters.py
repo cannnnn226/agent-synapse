@@ -758,11 +758,16 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
         channel_name = "tui_terminal" if is_tui else "app"
 
         if not gui_bin or not app_name:
-            send_macos_notification("Agent Synapse 回传", f"{task['targetAgent']} → {caller_agent}", message[:180])
-            return {"status": "notified", "wakeChannel": f"{channel_name}_fallback_notify", "issue": "missing_gui_bin_or_app"}
+            ok_n = send_macos_notification("Agent Synapse 回传", f"{task['targetAgent']} → {caller_agent}", message[:180])
+            return {
+                "status": "notified" if ok_n else "not_queued",
+                "wakeChannel": f"{channel_name}_fallback_notify",
+                "issue": "missing_gui_bin_or_app" if ok_n else "notification_failed",
+            }
 
         # 0. 非终端桌面 App 首选零抢焦点后台发送（AXManualAccessibility + bg-send）
         is_one_way_send = str(task.get("task") or "").startswith("send-")
+        no_flash = bool(task.get("noFlash", False))
         retry_hint = (
             f"单向消息未写入 {app_name}，请切回目标会话查看"
             if is_one_way_send
@@ -772,6 +777,11 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
             f"已保留 {app_name} 草稿，单向消息未写入"
             if is_one_way_send
             else f"已保留 {app_name} 草稿，请运行 synapse result {task['task']}"
+        )
+        busy_hint = (
+            f"未抢占 {app_name} 焦点，单向消息未写入"
+            if is_one_way_send
+            else f"未抢占 {app_name} 焦点，可运行 synapse result {task['task']}"
         )
         caller_session_title = ""
         bg_needs_flash = False
@@ -826,9 +836,21 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                         )
                         return {"status": "deferred_window_mismatch", "wakeChannel": "app", "app": app_name, "detail": bg_detail}
                     if bg_detail == "react_requires_active_window":
+                        if no_flash:
+                            send_macos_notification(
+                                "Synapse 回传已就绪（已禁止切窗）",
+                                retry_hint,
+                                message[:160],
+                            )
+                            return {
+                                "status": "deferred_no_flash",
+                                "wakeChannel": "app",
+                                "app": app_name,
+                                "detail": "react_requires_active_window",
+                            }
                         bg_needs_flash = True
-                    elif caller_session_title and not title_filter and bg_detail in ("no_composer_found", "no_ax_windows"):
-                        # 存在会话标题约束但找不到输入框时，绝不降级到无会话校验的盲目 focus+paste
+                    elif caller_session_title and bg_detail in ("no_composer_found", "no_ax_windows"):
+                        # 存在会话标题约束（无论是否同时传了 --window）且找不到输入框时，绝不降级到无会话校验的盲目 focus+paste
                         send_macos_notification(
                             "Synapse 回传已就绪（未定位到目标输入框）",
                             retry_hint,
@@ -840,16 +862,16 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
 
         # 0.5 终端 TUI 安全防误写：未指定精确窗口/标签标题时，绝不往用户当前活跃终端窗格盲目粘贴，改为安全系统通知
         if is_tui and not title_filter:
-            send_macos_notification(
+            ok_n = send_macos_notification(
                 "Synapse 回传已就绪（终端 TUI）",
                 f"为防误写入 {app_name} 其他标签，已安全通知；可在控制台点「切到会话」一键恢复",
                 message[:160],
             )
             return {
-                "status": "notified",
+                "status": "notified" if ok_n else "not_queued",
                 "wakeChannel": "tui_terminal_safe_notify",
                 "app": app_name,
-                "detail": "tui_requires_window_filter_for_paste",
+                "detail": "tui_requires_window_filter_for_paste" if ok_n else "notification_failed",
             }
 
         # 1. 终端 TUI 或需要活动窗口的 Electron App：先做键鼠空闲避让
@@ -858,7 +880,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
             if idle_res.returncode != 0:
                 send_macos_notification(
                     "Synapse 回传已就绪（检测到操作中）",
-                    f"未抢占 {app_name} 焦点，可运行 synapse result {task['task']}",
+                    busy_hint,
                     message[:160],
                 )
                 return {"status": "deferred_busy", "wakeChannel": channel_name, "app": app_name}
@@ -910,7 +932,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                 if draft_info.get("ok") and not draft_info.get("allEmpty", True):
                     send_macos_notification(
                         "Synapse 回传已就绪（输入框有草稿）",
-                        f"已保留 {app_name} 草稿，请运行 synapse result {task['task']}",
+                        draft_hint,
                         message[:160],
                     )
                     return {"status": "deferred_draft", "wakeChannel": channel_name, "app": app_name}

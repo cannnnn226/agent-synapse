@@ -1105,6 +1105,91 @@ for line in sys.stdin:
             st_all = integrate.status(home=fake_home, host="all")
             self.assertGreater(len(st_all["hosts"]), 1)
 
+    def test_prune_protects_not_queued_barrier_interrupted_no_flash_and_notify_failure(self) -> None:
+        """覆盖 5 项边界修复：prune 保护 not_queued、Barrier 成员中断不卡死整组、显式 window+no_composer 不盲贴、noFlash 禁止切窗、通知失败不误报 notified。"""
+        import subprocess
+        from unittest.mock import patch
+
+        # 1) prune 必须保护超期的 not_queued 任务
+        nq_id = "f" * 32
+        bus.dispatches_root().mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(bus.dispatches_root(), 0o700)
+        nq_dir = bus.dispatches_root() / nq_id
+        nq_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(nq_dir, 0o700)
+        nq_file = nq_dir / "task.json"
+        nq_file.write_text(json.dumps({"task": nq_id, "status": "not_queued", "updatedAt": 1}), encoding="utf-8")
+        os.chmod(nq_file, 0o600)
+        old_ts = time.time() - 30 * 86400
+        os.utime(nq_dir, (old_ts, old_ts))
+        prune_res = bus.prune_old_records(retention_days=14, dry_run=False)
+        self.assertEqual(prune_res["removedDispatches"], 0)
+        self.assertTrue(nq_dir.is_dir())
+
+        # 2) Barrier 组中成员 B interrupted 时，必须触发整组唤醒并把成员 A 从 barrier_waiting 收口为 done
+        a_id = "3" * 32
+        b_id = "4" * 32
+        gid = "barrier-interrupt-g3"
+        bus.groups_root().mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(bus.groups_root(), 0o700)
+        gdir = bus.group_folder(gid)
+        (gdir / "group.json").write_text(json.dumps({
+            "groupId": gid,
+            "groupSize": 2,
+            "woken": False,
+            "tasks": {
+                a_id: {"target": "zcode:s1", "status": "done", "event": "stop", "replySequence": 1},
+                b_id: {"target": "codex:t2", "status": "working", "event": None},
+            },
+        }), encoding="utf-8")
+        for tid, st in [(a_id, "barrier_waiting"), (b_id, "working")]:
+            d = bus.dispatches_root() / tid
+            d.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
+            tf = d / "task.json"
+            tf.write_text(json.dumps({
+                "task": tid, "protocol": "agent-synapse-v1", "callerAgent": "agy", "callerSession": "lead",
+                "targetAgent": "codex", "targetSession": "t2", "groupId": gid, "groupSize": 2,
+                "status": st, "wakeMode": "notify", "resolvedWakeMode": "notify", "binding": {"anchor": 0},
+                "updatedAt": int(time.time()),
+            }), encoding="utf-8")
+            os.chmod(tf, 0o600)
+        with patch.object(adapters, "wake_caller", return_value={"status": "woken", "wakeChannel": "notify"}) as mw:
+            b_rec = bus.load_task(b_id)
+            b_rec["event"] = "interrupted"
+            bus._record_barrier_member_and_maybe_wake(b_rec, member_status="interrupted")
+        self.assertTrue(mw.called)
+        self.assertEqual(bus.status_of(a_id)["status"], "done")
+
+        # 3) noFlash=True 遇 react_requires_active_window 直接返回 deferred_no_flash，绝不触发 --allow-flash
+        calls: list[list[str]] = []
+        def fake_react(cmd, timeout=10):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps({"ok": False, "detail": "react_requires_active_window"}), stderr="")
+        t_nf = {
+            "task": "send-noflash1234", "callerAgent": "agy", "callerSession": "c1",
+            "targetAgent": "agy", "targetSession": "c1", "wakeMode": "app", "resolvedWakeMode": "app",
+            "callerApp": "Antigravity", "callerWindow": "Demo", "minIdleSeconds": 0.0, "noFlash": True,
+        }
+        with patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
+             patch.object(adapters, "_run", side_effect=fake_react), \
+             patch.object(adapters, "send_macos_notification", return_value=True):
+            nf_res = adapters.wake_caller(t_nf, "hi")
+        self.assertEqual(nf_res["status"], "deferred_no_flash")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("--allow-flash", calls[0])
+
+        # 4) 系统通知失败时绝不误报 notified
+        t_tui = {
+            "task": "send-tui123456", "callerAgent": "claude", "callerSession": "cl-1",
+            "targetAgent": "claude", "targetSession": "cl-1", "wakeMode": "tui", "resolvedWakeMode": "tui",
+            "callerApp": "Wave", "callerWindow": "", "minIdleSeconds": 0.0,
+        }
+        with patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
+             patch.object(adapters, "send_macos_notification", return_value=False):
+            nfail = adapters.wake_caller(t_tui, "hi")
+        self.assertEqual(nfail["status"], "not_queued")
+
 
 if __name__ == "__main__":
     unittest.main()

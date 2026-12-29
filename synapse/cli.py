@@ -76,6 +76,7 @@ def main(argv: list[str] | None = None) -> Any:
     p_send.add_argument("--app", default=None, help="可选：目标桌面 App 或终端名称")
     p_send.add_argument("--window", default=None, help="可选：目标窗口标题过滤")
     p_send.add_argument("--min-idle", type=float, default=None, help="可选：键鼠空闲避让阈值（秒）")
+    p_send.add_argument("--no-flash", action="store_true", help="严格禁止短暂切窗：若 Electron 拒绝后台输入则直接退避通知")
 
     p_prep = sub.add_parser("prepare", help="登记一条跨 Agent（含自调）派单任务")
     p_prep.add_argument("--from", dest="caller", default="auto", help="发起方 <agent>:<session> 或 auto")
@@ -196,6 +197,7 @@ def main(argv: list[str] | None = None) -> Any:
             app_name=args.app,
             window_title=args.window,
             min_idle_seconds=args.min_idle,
+            no_flash=args.no_flash,
         )
     if args.action == "prepare":
         return bus.prepare(

@@ -25,12 +25,12 @@ FINAL_STATUSES = {
     "cancelled", "interrupted",
 }
 PROTECTED_PRUNE_STATUSES = {
-    "prepared", "starting", "watching", "working", "sending",
-    "barrier_waiting", "deferred_busy", "deferred_draft", "deferred_window_mismatch",
+    "prepared", "starting", "watching", "working", "sending", "not_queued",
+    "barrier_waiting", "deferred_busy", "deferred_draft", "deferred_window_mismatch", "deferred_no_flash",
 }
 READABLE_RESULT_STATUSES = {
     "done", "queued", "woken", "notified", "not_queued",
-    "deferred_draft", "deferred_busy", "deferred_window_mismatch", "barrier_waiting",
+    "deferred_draft", "deferred_busy", "deferred_window_mismatch", "deferred_no_flash", "barrier_waiting",
 }
 WAKE_MODES = ("auto", "app", "desktop", "tui", "cli", "codex_queue", "notify")
 MAX_DEPTH = 2
@@ -419,27 +419,41 @@ def _finalize_barrier_siblings(group_id: str, exclude_task_id: str) -> None:
         return
 
 
-def _complete_with_barrier_or_wake(task: dict[str, Any]) -> None:
+def _record_barrier_member_and_maybe_wake(task: dict[str, Any], member_status: str = "done") -> None:
+    """将 Barrier 组成员记为终态（done / interrupted / cancelled / error），全部到达终态后唤醒发起方，防止单成员异常卡死整组。"""
     group_id = task.get("groupId")
     if not group_id:
-        _deliver_wake(task)
+        if member_status == "done":
+            _deliver_wake(task)
+        else:
+            save_task(task, member_status)
         return
 
     gdir = group_folder(group_id)
     should_wake_group = False
     group_message: Optional[str] = None
+    terminal_member_statuses = {"done", "interrupted", "cancelled", "error"}
 
     with locked(gdir):
         gfile = gdir / "group.json"
+        if not gfile.is_file():
+            if member_status == "done":
+                _deliver_wake(task)
+            else:
+                save_task(task, member_status)
+            return
         gdata = json.loads(gfile.read_text(encoding="utf-8"))
         gdata["tasks"][task["task"]] = {
             "target": f"{task['targetAgent']}:{task['targetSession']}",
-            "status": "done",
-            "event": task["event"],
-            "replySequence": task["replySequence"],
+            "status": member_status,
+            "event": task.get("event") or member_status,
+            "replySequence": task.get("replySequence"),
         }
-        done_count = sum(1 for v in gdata["tasks"].values() if v.get("status") == "done")
-        if done_count >= gdata["groupSize"] and not gdata.get("woken"):
+        finished_count = sum(
+            1 for v in gdata["tasks"].values()
+            if isinstance(v, dict) and v.get("status") in terminal_member_statuses
+        )
+        if finished_count >= gdata["groupSize"] and not gdata.get("woken"):
             gdata["woken"] = True
             gdata["completedAt"] = int(time.time())
             should_wake_group = True
@@ -448,8 +462,14 @@ def _complete_with_barrier_or_wake(task: dict[str, Any]) -> None:
 
     if should_wake_group and group_message is not None:
         _deliver_wake(task, custom_message=group_message)
-    else:
+    elif member_status == "done":
         save_task(task, "barrier_waiting")
+    else:
+        save_task(task, member_status)
+
+
+def _complete_with_barrier_or_wake(task: dict[str, Any]) -> None:
+    _record_barrier_member_and_maybe_wake(task, member_status="done")
 
 
 def confirm(key: str, caller_spec: Optional[str] = None, no_launch: bool = False) -> dict[str, Any]:
@@ -516,8 +536,9 @@ def send_message(
     app_name: Optional[str] = None,
     window_title: Optional[str] = None,
     min_idle_seconds: Optional[float] = None,
+    no_flash: bool = False,
 ) -> dict[str, Any]:
-    """向指定 Agent 会话发送一条单向消息或通知（不启动后台监听闭环，复用全部空闲/草稿/错窗硬闸门）。"""
+    """向指定 Agent 会话发送一条单向消息或通知（不启动后台监听闭环，复用全部空闲/草稿/错窗硬闸门；no_flash=True 时严格禁止切窗）。"""
     clean_text = (text or "").strip()
     if not clean_text:
         raise ValueError("empty_message")
@@ -540,6 +561,7 @@ def send_message(
         "callerSendKey": "return",
         "minIdleSeconds": eff_min_idle,
         "idleTimeoutSeconds": eff_idle_timeout,
+        "noFlash": bool(no_flash),
     }
     receipt = adapters.wake_caller(desc, clean_text)
     return {
@@ -555,7 +577,7 @@ def wake_retry(key: str) -> dict[str, Any]:
     """
     with locked(task_folder(key)):
         task = load_task(key)
-        if task["status"] not in {"deferred_busy", "deferred_draft", "deferred_window_mismatch", "not_queued"}:
+        if task["status"] not in {"deferred_busy", "deferred_draft", "deferred_window_mismatch", "deferred_no_flash", "not_queued"}:
             raise ValueError("task_not_retryable")
         custom_msg: Optional[str] = None
         gid = task.get("groupId")
@@ -565,7 +587,10 @@ def wake_retry(key: str) -> dict[str, Any]:
                 try:
                     gdata = json.loads(gfile.read_text(encoding="utf-8"))
                     tasks_map = gdata.get("tasks") if isinstance(gdata.get("tasks"), dict) else {}
-                    done_count = sum(1 for v in tasks_map.values() if isinstance(v, dict) and v.get("status") == "done")
+                    done_count = sum(
+                        1 for v in tasks_map.values()
+                        if isinstance(v, dict) and v.get("status") in {"done", "interrupted", "cancelled", "error"}
+                    )
                     if done_count >= int(gdata.get("groupSize") or 0) > 0:
                         custom_msg = _render_group_notice(gdata)
                 except Exception:
@@ -1053,7 +1078,8 @@ def watch(key: str, settle_map: Optional[dict[str, float]] = None) -> None:
             if rec["status"] not in {"starting", "watching", "working"}:
                 return
             if obs.kind == "interrupted":
-                save_task(rec, "interrupted")
+                rec.update(event="interrupted")
+                _record_barrier_member_and_maybe_wake(rec, member_status="interrupted")
                 return
             rec.update(event=obs.kind, replySequence=obs.sequence)
             _complete_with_barrier_or_wake(rec)

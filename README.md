@@ -35,6 +35,7 @@
    - **`notify`（仅通知）**：只弹系统通知，不操作任何窗口。
 3. **温和桌面接管 & 硬安全护栏**：
    - 回传前通过 macOS 原生 `CGEventSourceSecondsSinceLastEventType` 检测键鼠空闲（默认 ≥ 2 秒），并经原生 AX 辅助功能树核查输入框草稿（`draft-check`）；**用户正在打字或输入框有草稿时绝不抢焦点、绝不覆盖草稿**，柔和退避为系统通知并支持 `synapse wake-retry`。
+   - **方向边界透明**：发往 Codex 走原生队列（全程零切窗）；发往 Electron 桌面 App（如 Antigravity）在窗口非激活时受 Chromium 限制会先等空闲再微闪 ~0.25 秒发送并立刻还原原前台窗口；如需严格禁止切窗，可传 `--no-flash` / `noFlash: true` 直接退避为系统通知。
    - 终端新标签跳转内置 **AX 实证安全闸**：未确认真正打开新标签或新窗口时立刻中止，绝不向用户当前正在跑任务的终端窗格误输入命令。
 4. **6 态生命周期感知 + 卡住求救 + Barrier 并行汇聚**：
    - 实时追踪 `prepared → watching → working → stop / error / interrupted`，支持 `--stall-timeout` 检测对方卡在权限审批时主动触发 `needs_input` 求救。
@@ -235,7 +236,7 @@ synapse prune --days 7 --max-count 100     # 按自定义策略清理
 # 1. 原生 Swift 桌面引擎离线自测（8 项）
 synapse gui --selftest
 
-# 2. Python 全矩阵离线单元测试（21 项，覆盖跨 Agent 互控、自调、温和避让、错窗硬闸门、Barrier 汇聚与重试、MCP/ACP、一键接入与自动清理）
+# 2. Python 全矩阵离线单元测试（22 项，覆盖跨 Agent 互控、自调、温和避让、错窗/禁切窗硬闸门、Barrier 汇聚与异常收口、MCP/ACP、一键接入与自动清理）
 python3 -B -W default -m unittest discover -s tests -v
 ```
 

@@ -71,6 +71,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "app": {"type": "string", "description": "可选：显式指定目标桌面 App 或终端名称"},
                     "window": {"type": "string", "description": "可选：显式指定目标窗口标题过滤"},
                     "minIdleSeconds": {"type": "number", "description": "可选：键鼠空闲避让阈值（秒）"},
+                    "noFlash": {"type": "boolean", "default": False, "description": "严格禁止短暂切窗：若 Electron 拒绝后台输入则直接退避通知"},
                 },
                 "required": ["to", "text"],
             },
@@ -236,6 +237,7 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
             app_name=args.get("app"),
             window_title=args.get("window"),
             min_idle_seconds=args.get("minIdleSeconds"),
+            no_flash=bool(args.get("noFlash", False)),
         )
     if name == "synapse_cancel":
         return bus.cancel_task(str(args["task"]))
