@@ -132,7 +132,7 @@ class TestAgentSynapse(unittest.TestCase):
     def test_agy_to_zcode_6state_and_gentle_desktop_wake(self) -> None:
         """AGY 派单 ZCode：验证 pending → working → stop 6 态演进、桌面温和唤醒与只读 result 验收。"""
         _init_zcode_db(self.zcode_db, "zc-session-1")
-        prep = bus.prepare("agy:conv-agy-1", "zcode:zc-session-1", "请检查单测并给出结论")
+        prep = bus.prepare("agy:conv-agy-1", "zcode:zc-session-1", "请检查单测并给出结论", caller_window="Antigravity")
         self.assertEqual(prep["resolvedWakeMode"], "app")
 
         full_text = prep["marker"] + "请检查单测并给出结论"
@@ -183,8 +183,9 @@ class TestAgentSynapse(unittest.TestCase):
         self.assertEqual(subcmds, ["bg-send"])
         # 验证防注入：后台写入内容不含外部回复原文，只含固定回执和任务 ID
         bg_cmd = calls[0]
-        self.assertIn(prep["task"], bg_cmd[-1])
-        self.assertNotIn("全部 12 项单测通过", bg_cmd[-1])
+        bg_text = bg_cmd[bg_cmd.index("--text") + 1]
+        self.assertIn(prep["task"], bg_text)
+        self.assertNotIn("全部 12 项单测通过", bg_text)
 
         res = bus.result_of(prep["task"], caller_spec="agy:conv-agy-1")
         self.assertEqual(res["event"], "stop")
@@ -274,7 +275,7 @@ class TestAgentSynapse(unittest.TestCase):
     def test_gentle_wake_defers_on_busy_user_or_draft_and_retries(self) -> None:
         """用户正在打字或输入框有草稿时，绝不抢焦点/不覆草稿，退避后支持 wake_retry 重试。"""
         _init_zcode_db(self.zcode_db, "zc-gentle")
-        prep = bus.prepare("zcode:zc-caller", "zcode:zc-gentle", "温和唤醒测试")
+        prep = bus.prepare("zcode:zc-caller", "zcode:zc-gentle", "温和唤醒测试", caller_window="ZCode")
         _zcode_insert_user(self.zcode_db, "zc-gentle", "u1", 1, prep["marker"] + "温和唤醒测试")
         bus.confirm(prep["task"], no_launch=True)
         _zcode_insert_assistant(self.zcode_db, "zc-gentle", "a1", "u1", 2, text="完成了", completed=True, finish="stop")
@@ -959,6 +960,150 @@ for line in sys.stdin:
         called_task, called_msg = mock_wake.call_args[0]
         self.assertEqual(called_task["callerWindow"], "Demo")
         self.assertEqual(called_msg, "Evaluation report ready")
+
+    def test_short_task_prefix_and_barrier_sibling_finalization(self) -> None:
+        """验证 8 位短 ID 读取/重试、Barrier 组重试后成员收口可归档、清理旧 issue，以及 prune 保护未完成重试组。"""
+        import hashlib
+        from unittest.mock import patch
+
+        t1 = "a1b2c3d4" + "0" * 24
+        t2 = "e5f60718" + "0" * 24
+        gid = "barrier-finalize-g2"
+        bus.groups_root().mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(bus.groups_root(), 0o700)
+        gdir = bus.group_folder(gid)
+        gdata = {
+            "groupId": gid,
+            "groupSize": 2,
+            "woken": True,
+            "tasks": {
+                t1: {"target": "zcode:sess_1", "status": "done", "event": "stop", "replySequence": 1},
+                t2: {"target": "codex:thread_2", "status": "done", "event": "stop", "replySequence": 1},
+            },
+        }
+        (gdir / "group.json").write_text(json.dumps(gdata), encoding="utf-8")
+        # 故意把 group 目录改旧到 20 天前，验证 prune 不会删掉还有待重试成员的 group.json
+        old_ts = time.time() - 20 * 86400
+        os.utime(gdir, (old_ts, old_ts))
+
+        bus.dispatches_root().mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(bus.dispatches_root(), 0o700)
+        for tid, st, txt, extra in [
+            (t1, "barrier_waiting", "FIRST_MEMBER_OK", {}),
+            (t2, "not_queued", "SECOND_MEMBER_OK", {"issue": "focus_failed"}),
+        ]:
+            d = bus.dispatches_root() / tid
+            d.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
+            (d / "result.txt").write_text(txt, encoding="utf-8")
+            rec = {
+                "task": tid,
+                "mode": "protocol",
+                "protocol": "agent-synapse-v1",
+                "callerAgent": "agy",
+                "callerSession": "conv-lead",
+                "targetAgent": "codex",
+                "targetSession": "thread-x",
+                "groupId": gid,
+                "groupSize": 2,
+                "status": st,
+                "wakeMode": "app",
+                "resolvedWakeMode": "app",
+                "callerApp": "Antigravity",
+                "resultSha256": hashlib.sha256(txt.encode()).hexdigest(),
+                "binding": {"anchor": 0, "transport": "cli"},
+                "event": "stop",
+                "replySequence": 1,
+                "updatedAt": int(time.time()),
+                **extra,
+            }
+            tf = d / "task.json"
+            tf.write_text(json.dumps(rec), encoding="utf-8")
+            os.chmod(tf, 0o600)
+
+        # 1) 8 位短 ID 可直接读两份结果（含 not_queued 状态）
+        self.assertEqual(bus.result_of(t1[:8])["text"], "FIRST_MEMBER_OK")
+        self.assertEqual(bus.result_of(t2[:8])["text"], "SECOND_MEMBER_OK")
+
+        # 2) prune 必须保护还有待重试成员的 group.json
+        prune_preview = bus.prune_old_records(retention_days=14, dry_run=True)
+        self.assertEqual(prune_preview["removedGroups"], 0)
+
+        # 3) 用 8 位短 ID 重试 t2 成功后：t2 清除旧 issue，t1 从 barrier_waiting 收口为 done 且可归档
+        with patch.object(adapters, "wake_caller", return_value={"status": "woken", "wakeChannel": "app"}):
+            retried = bus.wake_retry(t2[:8])
+        self.assertEqual(retried["status"], "woken")
+        self.assertIsNone(retried.get("issue"))
+        self.assertEqual(bus.status_of(t1[:8])["status"], "done")
+        archived = bus.archive_task(t1[:8])
+        self.assertIsNotNone(archived.get("archivedAt"))
+
+    def test_zcode_session_table_lookup_and_missing_locator_guard(self) -> None:
+        """验证 ZCode 使用 session 表反查标题；缺失定位或 no_composer_found 时绝不降级盲目粘贴，单向发送不误导 result send-。"""
+        import sqlite3
+        import subprocess
+        from unittest.mock import patch
+
+        zdb = Path(os.environ["ZCODE_DB_PATH"])
+        with sqlite3.connect(zdb) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, title TEXT)")
+            conn.execute("INSERT OR REPLACE INTO session (id, title) VALUES (?, ?)", ("sess_real_1", "ZCode Real Title"))
+            conn.commit()
+        self.assertEqual(adapters._resolve_caller_session_title("zcode", "sess_real_1"), "ZCode Real Title")
+
+        # 缺失标题且无 callerWindow 时，直接安全退避，不调 bg-send/paste；单向 send- 通知不出现 synapse result send-
+        calls: list[list[str]] = []
+        notifies: list[tuple] = []
+        task_missing = {
+            "task": "send-abc123456789",
+            "callerAgent": "zcode",
+            "callerSession": "sess_unknown_999",
+            "targetAgent": "zcode",
+            "targetSession": "sess_unknown_999",
+            "wakeMode": "app",
+            "resolvedWakeMode": "app",
+            "callerApp": "ZCode",
+            "callerWindow": "",
+            "minIdleSeconds": 0.0,
+        }
+        with patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
+             patch.object(adapters, "_run", side_effect=lambda c, timeout=10: calls.append(c)), \
+             patch.object(adapters, "send_macos_notification", side_effect=lambda *a: notifies.append(a)):
+            res = adapters.wake_caller(task_missing, "hello")
+        self.assertEqual(res["status"], "deferred_window_mismatch")
+        self.assertEqual(res["detail"], "missing_session_locator")
+        self.assertEqual(calls, [])
+        self.assertNotIn("synapse result send-", str(notifies))
+
+        # 有标题但 bg-send 报 no_composer_found 时，绝不降级到无会话校验的 focus+paste
+        calls.clear()
+        task_with_title = dict(task_missing, callerSession="sess_real_1", targetSession="sess_real_1")
+        def fake_no_composer(cmd, timeout=10):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps({"ok": False, "detail": "no_composer_found"}), stderr="")
+        with patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
+             patch.object(adapters, "_run", side_effect=fake_no_composer), \
+             patch.object(adapters, "send_macos_notification"):
+            res2 = adapters.wake_caller(task_with_title, "hello")
+        self.assertEqual(res2["status"], "deferred_window_mismatch")
+        self.assertEqual(res2["detail"], "no_composer_found")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], "bg-send")
+
+    def test_integrate_status_filters_by_host(self) -> None:
+        """验证 integrate status --host <id> 仅返回指定宿主并准确统计计数。"""
+        from synapse import integrate
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td)
+            (fake_home / ".config" / "opencode").mkdir(parents=True)
+            (fake_home / ".codex").mkdir(parents=True)
+            st_one = integrate.status(home=fake_home, host="opencode")
+            self.assertEqual(len(st_one["hosts"]), 1)
+            self.assertEqual(st_one["hosts"][0]["id"], "opencode")
+            self.assertEqual(st_one["installedCount"], 1)
+            st_all = integrate.status(home=fake_home, host="all")
+            self.assertGreater(len(st_all["hosts"]), 1)
 
 
 if __name__ == "__main__":

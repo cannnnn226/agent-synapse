@@ -235,7 +235,7 @@ synapse prune --days 7 --max-count 100     # 按自定义策略清理
 # 1. 原生 Swift 桌面引擎离线自测（8 项）
 synapse gui --selftest
 
-# 2. Python 全矩阵离线单元测试（15 项，覆盖 4×4 互控、自调、温和避让、Barrier、MCP/ACP、一键接入与自动清理）
+# 2. Python 全矩阵离线单元测试（21 项，覆盖跨 Agent 互控、自调、温和避让、错窗硬闸门、Barrier 汇聚与重试、MCP/ACP、一键接入与自动清理）
 python3 -B -W default -m unittest discover -s tests -v
 ```
 

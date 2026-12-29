@@ -675,11 +675,11 @@ def _resolve_caller_session_title(agent: str, session_id: str) -> str:
                     if row and isinstance(row[0], str) and row[0].strip():
                         return row[0].strip()
         elif agent == "zcode":
-            db_path = Path(os.environ.get("ZCODE_DB_PATH") or Path.home() / ".zcode/data/zcode.db").expanduser()
+            db_path = ZCodeTargetAdapter.db_path()
             if db_path.is_file():
                 with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
                     row = conn.execute(
-                        "SELECT title FROM sessions WHERE id = ? LIMIT 1",
+                        "SELECT title FROM session WHERE id = ? LIMIT 1",
                         (session_id,),
                     ).fetchone()
                     if row and isinstance(row[0], str) and row[0].strip():
@@ -762,10 +762,37 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
             return {"status": "notified", "wakeChannel": f"{channel_name}_fallback_notify", "issue": "missing_gui_bin_or_app"}
 
         # 0. 非终端桌面 App 首选零抢焦点后台发送（AXManualAccessibility + bg-send）
+        is_one_way_send = str(task.get("task") or "").startswith("send-")
+        retry_hint = (
+            f"单向消息未写入 {app_name}，请切回目标会话查看"
+            if is_one_way_send
+            else f"已安全中止向 {app_name} 写入，防止误投，请运行 synapse result {task['task']}"
+        )
+        draft_hint = (
+            f"已保留 {app_name} 草稿，单向消息未写入"
+            if is_one_way_send
+            else f"已保留 {app_name} 草稿，请运行 synapse result {task['task']}"
+        )
         caller_session_title = ""
         bg_needs_flash = False
         if not is_tui and caller_session:
             caller_session_title = _resolve_caller_session_title(caller_agent, caller_session)
+
+        # 多会话桌面 App（agy / zcode / codex）必须具备精确窗口标题或反查出的会话标题，缺失定位条件时绝不盲目投递到 windows[0]
+        multi_session_desktop_agents = {"agy", "zcode", "codex"}
+        if not is_tui and caller_agent in multi_session_desktop_agents and not title_filter and not caller_session_title:
+            send_macos_notification(
+                "Synapse 回传已就绪（缺少会话定位条件）",
+                retry_hint,
+                message[:160],
+            )
+            return {
+                "status": "deferred_window_mismatch",
+                "wakeChannel": "app",
+                "app": app_name,
+                "detail": "missing_session_locator",
+            }
+
         if not is_tui:
             bg_cmd = [gui_bin, "bg-send", "--app", app_name, "--text", message]
             if title_filter:
@@ -787,19 +814,27 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                     if bg_detail == "draft_not_empty":
                         send_macos_notification(
                             "Synapse 回传已就绪（输入框有草稿）",
-                            f"已保留 {app_name} 草稿，请运行 synapse result {task['task']}",
+                            draft_hint,
                             message[:160],
                         )
                         return {"status": "deferred_draft", "wakeChannel": "app", "app": app_name}
                     if bg_detail in ("window_title_not_matched", "session_not_matched"):
                         send_macos_notification(
                             "Synapse 回传已就绪（未定位到原会话）",
-                            f"已安全中止向 {app_name} 写入，防止误投，请运行 synapse result {task['task']}",
+                            retry_hint,
                             message[:160],
                         )
                         return {"status": "deferred_window_mismatch", "wakeChannel": "app", "app": app_name, "detail": bg_detail}
                     if bg_detail == "react_requires_active_window":
                         bg_needs_flash = True
+                    elif caller_session_title and not title_filter and bg_detail in ("no_composer_found", "no_ax_windows"):
+                        # 存在会话标题约束但找不到输入框时，绝不降级到无会话校验的盲目 focus+paste
+                        send_macos_notification(
+                            "Synapse 回传已就绪（未定位到目标输入框）",
+                            retry_hint,
+                            message[:160],
+                        )
+                        return {"status": "deferred_window_mismatch", "wakeChannel": "app", "app": app_name, "detail": bg_detail}
                 except json.JSONDecodeError:
                     pass
 
@@ -850,14 +885,14 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                     if det == "draft_not_empty":
                         send_macos_notification(
                             "Synapse 回传已就绪（输入框有草稿）",
-                            f"已保留 {app_name} 草稿，请运行 synapse result {task['task']}",
+                            draft_hint,
                             message[:160],
                         )
                         return {"status": "deferred_draft", "wakeChannel": "app", "app": app_name}
-                    if det in ("window_title_not_matched", "session_not_matched"):
+                    if det in ("window_title_not_matched", "session_not_matched", "no_composer_found", "no_ax_windows"):
                         send_macos_notification(
                             "Synapse 回传已就绪（未定位到原会话）",
-                            f"已安全中止向 {app_name} 写入，防止误投，请运行 synapse result {task['task']}",
+                            retry_hint,
                             message[:160],
                         )
                         return {"status": "deferred_window_mismatch", "wakeChannel": "app", "app": app_name, "detail": det}

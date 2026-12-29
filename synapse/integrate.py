@@ -196,9 +196,12 @@ def _skill_status(spec: dict[str, Any]) -> tuple[bool, Optional[str]]:
     return False, None
 
 
-def status(home: Optional[Path] = None) -> dict[str, Any]:
+def status(home: Optional[Path] = None, host: str = "all") -> dict[str, Any]:
+    target = (host or "all").strip().lower()
     hosts: list[dict[str, Any]] = []
     for spec in _host_specs(home):
+        if target != "all" and spec["id"] != target:
+            continue
         installed = _is_host_installed(spec, home=home)
         mcp_ok = _has_mcp(spec) if installed else False
         skill_ok, skill_name = _skill_status(spec) if installed else (False, None)
@@ -217,6 +220,7 @@ def status(home: Optional[Path] = None) -> dict[str, Any]:
     return {
         "synapseCommand": _synapse_command(),
         "bundledSkill": str(_bundled_skill_path()),
+        "hostFilter": target,
         "installedCount": len(installed_hosts),
         "readyCount": sum(1 for h in installed_hosts if h["ready"]),
         "hosts": hosts,

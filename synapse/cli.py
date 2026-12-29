@@ -261,7 +261,7 @@ def main(argv: list[str] | None = None) -> Any:
             return integrate.apply(host=args.host, mcp_only=args.mcp_only, force_skill=args.force_skill)
         if args.int_action == "remove":
             return integrate.remove(host=args.host)
-        return integrate.status()
+        return integrate.status(host=args.host)
     if args.action == "prune":
         return bus.prune_old_records(
             retention_days=args.days,

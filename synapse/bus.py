@@ -29,7 +29,7 @@ PROTECTED_PRUNE_STATUSES = {
     "barrier_waiting", "deferred_busy", "deferred_draft", "deferred_window_mismatch",
 }
 READABLE_RESULT_STATUSES = {
-    "done", "queued", "woken", "notified",
+    "done", "queued", "woken", "notified", "not_queued",
     "deferred_draft", "deferred_busy", "deferred_window_mismatch", "barrier_waiting",
 }
 WAKE_MODES = ("auto", "app", "desktop", "tui", "cli", "codex_queue", "notify")
@@ -54,13 +54,34 @@ def _private_dir(path: Path) -> None:
         raise PermissionError("unsafe_directory")
 
 
-def task_folder(key: str) -> Path:
-    if not re.fullmatch("[a-f0-9]{32}", key):
+def resolve_task_id(key: str) -> str:
+    """支持完整 32 位 task ID 或 ≥6 位唯一 hex 前缀（兼容 Barrier 组通知里的 8 位短 ID）。"""
+    clean = (key or "").strip().lower()
+    if re.fullmatch("[a-f0-9]{32}", clean):
+        return clean
+    if not re.fullmatch("[a-f0-9]{6,31}", clean):
         raise ValueError("invalid_task")
     root = dispatches_root()
+    if not root.is_dir():
+        raise ValueError("invalid_task")
     _private_dir(root)
-    _private_dir(root / key)
-    return root / key
+    matches = [
+        p.name for p in root.iterdir()
+        if p.is_dir() and re.fullmatch("[a-f0-9]{32}", p.name) and p.name.startswith(clean)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError("ambiguous_task_prefix")
+    raise ValueError("invalid_task")
+
+
+def task_folder(key: str) -> Path:
+    full_key = resolve_task_id(key)
+    root = dispatches_root()
+    _private_dir(root)
+    _private_dir(root / full_key)
+    return root / full_key
 
 
 def group_folder(group_id: str) -> Path:
@@ -119,12 +140,13 @@ def save_task(task: dict[str, Any], status: str, **fields: Any) -> None:
 
 
 def load_task(key: str, caller_check: Optional[tuple[str, str]] = None) -> dict[str, Any]:
-    path = task_folder(key) / "task.json"
+    full_key = resolve_task_id(key)
+    path = task_folder(full_key) / "task.json"
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise PermissionError("unsafe_record")
     task = json.loads(path.read_text(encoding="utf-8"))
-    if task.get("task") != key:
+    if task.get("task") != full_key:
         raise PermissionError("corrupted_record")
     if caller_check is not None:
         if (task.get("callerAgent"), task.get("callerSession")) != caller_check:
@@ -364,8 +386,37 @@ def _deliver_wake(task: dict[str, Any], custom_message: Optional[str] = None) ->
         save_task(task, "unknown", issue=type(exc).__name__)
         return public_view(task)
     next_status = receipt.pop("status", "unknown")
+    if next_status in {"woken", "queued", "notified"}:
+        task.pop("issue", None)
+        task.pop("detail", None)
     save_task(task, next_status, **receipt)
+    # 若属于 Barrier 组且整组唤醒成功，把同组先前处于 barrier_waiting 的成员收口为 done，便于正常归档
+    gid = task.get("groupId")
+    if gid and next_status in {"woken", "queued", "notified"}:
+        _finalize_barrier_siblings(gid, exclude_task_id=task["task"])
     return public_view(task)
+
+
+def _finalize_barrier_siblings(group_id: str, exclude_task_id: str) -> None:
+    try:
+        gfile = group_folder(group_id) / "group.json"
+        if not gfile.is_file():
+            return
+        gdata = json.loads(gfile.read_text(encoding="utf-8"))
+        tasks_map = gdata.get("tasks") if isinstance(gdata.get("tasks"), dict) else {}
+        for tid in tasks_map.keys():
+            if tid == exclude_task_id:
+                continue
+            try:
+                tpath = task_folder(tid)
+                with locked(tpath):
+                    sib = load_task(tid)
+                    if sib.get("status") == "barrier_waiting":
+                        save_task(sib, "done")
+            except Exception:
+                continue
+    except Exception:
+        return
 
 
 def _complete_with_barrier_or_wake(task: dict[str, Any]) -> None:
@@ -864,7 +915,7 @@ def prune_old_records(
                     except OSError:
                         pass
 
-    # 清理已过期或空置的 Barrier groups 目录
+    # 清理已过期或空置的 Barrier groups 目录（若组内仍有受保护/待重试任务，保留 group.json 以防重试丢组信息）
     g_root = groups_root()
     if g_root.is_dir():
         for gsub in g_root.iterdir():
@@ -873,6 +924,22 @@ def prune_old_records(
             try:
                 mtime = gsub.stat().st_mtime
             except OSError:
+                continue
+            has_protected_member = False
+            gfile = gsub / "group.json"
+            if gfile.is_file():
+                try:
+                    gdata = json.loads(gfile.read_text(encoding="utf-8"))
+                    for tid in (gdata.get("tasks") or {}).keys():
+                        tfile = d_root / tid / "task.json"
+                        if tfile.is_file():
+                            trec = json.loads(tfile.read_text(encoding="utf-8"))
+                            if trec.get("status") in (PROTECTED_PRUNE_STATUSES | {"not_queued"}):
+                                has_protected_member = True
+                                break
+                except Exception:
+                    pass
+            if has_protected_member:
                 continue
             if all_completed or mtime < cutoff:
                 freed_bytes += _dir_size_bytes(gsub)
