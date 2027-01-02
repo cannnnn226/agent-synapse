@@ -9,9 +9,10 @@ import re
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
-from . import __version__, acp_client, adapters, bound_session, bus, config as cfg_mod, conversations as conv_mod, integrate, mcp_server, protocol
+from . import __version__, acp_client, adapters, bound_session, bus, config as cfg_mod, conversations as conv_mod, integrate, mcp_server, protocol, receipt_audit, runtime_info
 
 
 def _pass_to_gui(gui_args: list[str]) -> int:
@@ -37,6 +38,10 @@ def main(argv: list[str] | None = None) -> Any:
 
     if len(raw) == 2 and raw[0] == "_watch":
         bus.watch(raw[1])
+        return None
+
+    if len(raw) == 2 and raw[0] == "_deliver_wait":
+        bus.deliver_wait(raw[1])
         return None
 
     if len(raw) == 2 and raw[0] == "_run_protocol":
@@ -107,6 +112,8 @@ def main(argv: list[str] | None = None) -> Any:
     p_send.add_argument("--launch-app-path", default=None, help="可选：冷启动隔离 App 实例路径")
     p_send.add_argument("--launch-arg", action="append", default=None, help="可选：冷启动隔离实例参数（可重复）")
     p_send.add_argument("--strict-atomic", action="store_true", help="仅允许原子通道，共享编辑器直接写前退避")
+    p_send.add_argument("--task", default=None, help="可选：显式关联的 prepared 任务 ID（核验实收后自动 confirm 绑定）")
+    p_send.add_argument("--wait-timeout", type=float, default=None, help="可选：写前预检阻塞自动等待超时秒数（默认 600，0 表示立即退避不等待）")
 
     p_reply = sub.add_parser("reply", help="在同一对话内回复指定消息（自动翻转方向，不另建孤立任务）")
     p_reply.add_argument("--to-message", required=True, help="被回复的消息 ID（msg-*）")
@@ -122,6 +129,7 @@ def main(argv: list[str] | None = None) -> Any:
     p_reply.add_argument("--no-flash", action="store_true", help="严格禁止短暂切窗")
     p_reply.add_argument("--title", default=None, help="可选：脱敏工作摘要")
     p_reply.add_argument("--idempotency-key", default=None, help="可选：重试幂等去重键")
+    p_reply.add_argument("--wait-timeout", type=float, default=None, help="可选：写前预检阻塞自动等待超时秒数（默认 600，0 表示立即退避不等待）")
 
     p_convs = sub.add_parser("conversations", help="查看同一对话多轮双向通信列表与时间线")
     conv_sub = p_convs.add_subparsers(dest="conv_action", required=True)
@@ -175,9 +183,11 @@ def main(argv: list[str] | None = None) -> Any:
 
     p_retry = sub.add_parser("wake-retry", help="对因忙碌或草稿退避的任务重新尝试唤醒")
     p_retry.add_argument("task")
+    p_retry.add_argument("--from", dest="caller", default=None)
 
     p_can = sub.add_parser("cancel", help="取消任务监听并卸载一次性 launchd 服务")
     p_can.add_argument("task")
+    p_can.add_argument("--from", dest="caller", default=None)
 
     p_arch = sub.add_parser("archive", help="将已结束派单软归档（可随时恢复）")
     p_arch.add_argument("task")
@@ -262,6 +272,28 @@ def main(argv: list[str] | None = None) -> Any:
     p_brecheck.add_argument("--request", required=True, help="原始请求 ID（如 send-...）")
     p_brecheck.add_argument("--text", default=None, help="原始正文（不传则从 stdin 读取）")
 
+    p_retract = sub.add_parser("retract-residue", help="受保护精确残文撤回（仅在历史失败单、原会话零提交、原始载荷逐字节/哈希/结构全匹配且后台安全时执行一次）")
+    p_retract.add_argument("--receipt", required=True, help="失败残文原单 ID（如 send-...）")
+    p_retract.add_argument("--conversation", required=True, help="绑定对话 ID（conv-...）")
+    p_retract.add_argument("--message-id", required=True, help="绑定消息 ID（msg-*）")
+    p_retract.add_argument("--target", "--to", dest="target", required=True, help="目标会话 <agent>:<session>")
+    p_retract.add_argument("--payload-json", required=True, help="原始载荷 JSON 文件路径（逐字节校验完整 SHA 与精确前缀）")
+    p_retract.add_argument("--full-sha256", required=True, help="原单完整正文逐字节 SHA-256")
+    p_retract.add_argument("--residue-sha256", required=True, help="待撤回精确残文逐字节 SHA-256")
+    p_retract.add_argument("--residue-len", type=int, required=True, help="待撤回精确残文字符数")
+    p_retract.add_argument("--top-sha256", required=True, help="顶层 AXValue 逐字节精确 SHA-256")
+    p_retract.add_argument("--paragraph-lengths", required=True, help="段落树逐段长度逗号列表（如 94,0,16）")
+    p_retract.add_argument("--max-age", type=float, required=True, help="回执最大允许秒龄（正数，过期拒删）")
+    p_retract.add_argument("--claim-token", required=True, help="单次授权唯一凭据（内部固定绑定失败单，不可换文件名重放）")
+    p_retract.add_argument("--app", default=None, help="可选：用于核对目标桌面 App 名称（必须与保存路由完全一致，绝不允许切换 App）")
+    p_retract.add_argument("--window", default=None, help="可选：目标窗口标题过滤")
+    p_retract.add_argument("--dry-run", action="store_true", help="仅做只读预检，不创建租约、不执行删除")
+
+    p_audit = sub.add_parser("audit-receipts", help="纯只读归因审计历史派单与单向消息实收（严禁补签、重发、改记录或接管外部消息）")
+    p_audit.add_argument("--conversation", default=None, help="可选：按对话 ID（conv-*）审计全部关联记录")
+    p_audit.add_argument("--id", dest="record_ids", action="append", default=None, help="可选：指定单条或多条 taskId/sendId（可重复）")
+    p_audit.add_argument("--only-unconfirmed", action="store_true", help="仅输出未确认或需核对的历史记录")
+
     args = parser.parse_args(raw)
     if args.action == "run":
         prompt_text = args.prompt if args.prompt is not None else sys.stdin.read()
@@ -309,6 +341,8 @@ def main(argv: list[str] | None = None) -> Any:
             launch_app_path=args.launch_app_path,
             launch_args=args.launch_arg,
             strict_atomic=args.strict_atomic,
+            task_id=args.task,
+            wait_timeout=args.wait_timeout,
         )
     if args.action == "reply":
         msg_text = args.text if args.text is not None else sys.stdin.read()
@@ -326,6 +360,7 @@ def main(argv: list[str] | None = None) -> Any:
             no_flash=args.no_flash,
             title=args.title,
             idempotency_key=args.idempotency_key,
+            wait_timeout=args.wait_timeout,
         )
     if args.action == "conversations":
         v_agent = None
@@ -372,9 +407,9 @@ def main(argv: list[str] | None = None) -> Any:
     if args.action == "result":
         return bus.result_of(args.task, caller_spec=args.caller, wait_seconds=args.wait_seconds)
     if args.action == "wake-retry":
-        return bus.wake_retry(args.task)
+        return bus.wake_retry(args.task, caller_spec=args.caller)
     if args.action == "cancel":
-        return bus.cancel_task(args.task)
+        return bus.cancel_task(args.task, caller_spec=args.caller)
     if args.action == "archive":
         return bus.archive_task(args.task)
     if args.action == "unarchive":
@@ -385,6 +420,7 @@ def main(argv: list[str] | None = None) -> Any:
         return {
             "adapters": adapters.REGISTRY.describe(),
             "protocolRuntimes": acp_client.detect_protocol_runtimes(),
+            "runtime": runtime_info.inspect_runtime_health(include_gui=True),
         }
     if args.action == "config":
         if args.cfg_action == "show":
@@ -450,6 +486,34 @@ def main(argv: list[str] | None = None) -> Any:
             request_id=args.request,
             message=body_text.strip(),
         )
+    if args.action == "retract-residue":
+        para_lens = [int(x.strip()) for x in args.paragraph_lengths.split(",") if x.strip() != ""]
+        pobj = json.loads(Path(args.payload_json).read_text(encoding="utf-8"))
+        if not isinstance(pobj, dict) or not isinstance(pobj.get("text"), str):
+            raise ValueError("invalid_payload_json")
+        return bus.retract_verified_residue(
+            args.receipt,
+            conversation_id=args.conversation,
+            expected_message_id=args.message_id,
+            target_spec=args.target,
+            payload_text=pobj["text"],
+            expected_full_sha256=args.full_sha256,
+            expected_residue_sha256=args.residue_sha256,
+            expected_residue_len=args.residue_len,
+            expected_top_sha256=args.top_sha256,
+            expected_paragraph_lengths=para_lens,
+            max_receipt_age_seconds=args.max_age,
+            claim_token=args.claim_token,
+            app_name=args.app,
+            window_title=args.window,
+            dry_run=args.dry_run,
+        )
+    if args.action == "audit-receipts":
+        return receipt_audit.audit_records(
+            conversation_id=args.conversation,
+            record_ids=args.record_ids,
+            only_unconfirmed=args.only_unconfirmed,
+        )
     raise ValueError("unknown_action")
 
 
@@ -481,6 +545,7 @@ def _handle_setup(doctor: bool = False, mcp_snippet: bool = False) -> Any:
         "protocolRuntimes": runtimes,
         "desktopBridge": gui_perms,
         "recovery": bus.diagnose_recovery(),
+        "runtime": runtime_info.inspect_runtime_health(include_gui=True),
         "headlessManagement": {
             "cli": "synapse config set --agent <agy|codex|zcode|claude|all> --mode <cli|app|acp|notify> [--app <AppName>]",
             "mcp": "Call MCP tool `synapse_config` (action='set-wake' / 'set-app' / 'set-acp')",
@@ -516,8 +581,13 @@ if __name__ == "__main__":
             print(json.dumps(out, ensure_ascii=False, indent=2))
     except Exception as error:
         reason = str(error) if isinstance(error, (ValueError, RuntimeError, PermissionError)) else ""
-        print(
-            json.dumps({"error": reason if re.fullmatch("[a-z0-9_]+", reason) else type(error).__name__}),
-            file=sys.stderr,
-        )
+        err_code = reason if re.fullmatch("[a-z0-9_]+", reason) else type(error).__name__
+        err_payload: dict[str, Any] = {"error": err_code}
+        if err_code == "deprecated_skill_option_unsupported":
+            err_payload["deprecated"] = True
+            err_payload["message"] = (
+                "Skill bridging options (--force-skill / --skill-only / --with-skill / --include-skill) "
+                "are deprecated and unsupported; Agent Synapse bridges MCP only without touching Skill files."
+            )
+        print(json.dumps(err_payload, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)

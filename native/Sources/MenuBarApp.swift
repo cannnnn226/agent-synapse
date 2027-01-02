@@ -3216,15 +3216,55 @@ final class MainConsoleWindowController: NSObject, NSWindowDelegate {
     }
 }
 
-// MARK: - 原生 UNUserNotificationCenter 通知中心（自带 AgentSynapse.app 图标、支持点击直达会话）
+// MARK: - 原生 UNUserNotificationCenter 通知中心（自带 AgentSynapse.app 图标、支持按 ID 去重、定向撤回与测试隔离）
+
+protocol SynapseNotificationBackend {
+    func post(identifier: String, title: String, subtitle: String, body: String, taskId: String?) -> ActionResultDTO
+    func dismiss(identifier: String) -> ActionResultDTO
+}
 
 final class SynapseNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
     static let shared = SynapseNotificationCenter()
+    static let fallbackIdPrefix = "synapse-fallback-"
 
     var onOpenTask: ((String?) -> Void)?
+    var testBackend: SynapseNotificationBackend?
 
     private var hasBundle: Bool {
         Bundle.main.bundleIdentifier != nil && Bundle.main.bundlePath.hasSuffix(".app")
+    }
+
+    static func notificationSinkPath() -> String? {
+        if let raw = ProcessInfo.processInfo.environment["SYNAPSE_NOTIFICATION_SINK"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return raw
+        }
+        return nil
+    }
+
+    static func isNotificationIsolationEnabled() -> Bool {
+        if notificationSinkPath() != nil { return true }
+        let raw = (ProcessInfo.processInfo.environment["SYNAPSE_DISABLE_NOTIFICATIONS"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw == "1" || raw == "true" || raw == "yes"
+    }
+
+    private static func appendToSink(_ record: [String: Any]) {
+        guard let path = notificationSinkPath() else { return }
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let data = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]),
+              var line = String(data: data, encoding: .utf8) else { return }
+        line.append("\n")
+        if FileManager.default.fileExists(atPath: path),
+           let fh = try? FileHandle(forWritingTo: url) {
+            fh.seekToEndOfFile()
+            fh.write(Data(line.utf8))
+            try? fh.close()
+        } else {
+            try? Data(line.utf8).write(to: url, options: .atomic)
+        }
     }
 
     func setup() {
@@ -3232,7 +3272,42 @@ final class SynapseNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         UNUserNotificationCenter.current().delegate = self
     }
 
-    func post(title: String, subtitle: String, body: String, taskId: String?) -> ActionResultDTO {
+    func post(title: String, subtitle: String, body: String, taskId: String?, identifier: String? = nil) -> ActionResultDTO {
+        let reqId: String
+        if let custom = identifier?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            reqId = custom
+        } else {
+            reqId = "synapse-\(UUID().uuidString)"
+        }
+
+        if let backend = testBackend {
+            return backend.post(identifier: reqId, title: title, subtitle: subtitle, body: body, taskId: taskId)
+        }
+
+        // 测试隔离模式：严禁触碰真实 macOS 通知中心，按需写入隔离 sink
+        if Self.isNotificationIsolationEnabled() {
+            var rec: [String: Any] = [
+                "action": "notify",
+                "notificationId": reqId,
+                "title": title.isEmpty ? "Agent Synapse" : title,
+                "subtitle": subtitle,
+                "body": body,
+                "ts": Int(Date().timeIntervalSince1970),
+            ]
+            if let tid = taskId, !tid.isEmpty {
+                rec["taskId"] = tid
+            }
+            Self.appendToSink(rec)
+            return ActionResultDTO(
+                ok: true,
+                action: "notify",
+                detail: "isolated_sink",
+                app: "AgentSynapse",
+                pid: nil,
+                path: Self.notificationSinkPath()
+            )
+        }
+
         guard hasBundle else {
             return ActionResultDTO(
                 ok: false,
@@ -3296,7 +3371,7 @@ final class SynapseNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             )
         }
 
-        // 2. 投递原生系统通知
+        // 2. 投递原生系统通知（同 identifier 会原地替换去重，不会堆叠）
         let content = UNMutableNotificationContent()
         content.title = title.isEmpty ? "Agent Synapse" : title
         if !subtitle.isEmpty {
@@ -3304,12 +3379,14 @@ final class SynapseNotificationCenter: NSObject, UNUserNotificationCenterDelegat
         }
         content.body = body
         content.sound = .default
+        var uinfo: [String: String] = ["notificationId": reqId]
         if let tid = taskId, !tid.isEmpty {
-            content.userInfo = ["taskId": tid]
+            uinfo["taskId"] = tid
         }
+        content.userInfo = uinfo
 
         let req = UNNotificationRequest(
-            identifier: "synapse-\(UUID().uuidString)",
+            identifier: reqId,
             content: content,
             trigger: nil
         )
@@ -3348,6 +3425,111 @@ final class SynapseNotificationCenter: NSObject, UNUserNotificationCenterDelegat
             pid: nil,
             path: nil
         )
+    }
+
+    /// 仅按精确唯一 ID 撤回该次临时兜底通知，严禁撤回显式 notify、其他任务或其他投递的通知。
+    func dismiss(identifier: String) -> ActionResultDTO {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(Self.fallbackIdPrefix), trimmed.count > Self.fallbackIdPrefix.count else {
+            return ActionResultDTO(
+                ok: false,
+                action: "dismiss-notify",
+                detail: "dismiss_requires_fallback_id",
+                app: "AgentSynapse",
+                pid: nil,
+                path: nil
+            )
+        }
+        if let backend = testBackend {
+            return backend.dismiss(identifier: trimmed)
+        }
+        if Self.isNotificationIsolationEnabled() {
+            Self.appendToSink([
+                "action": "dismiss",
+                "notificationId": trimmed,
+                "ts": Int(Date().timeIntervalSince1970),
+            ])
+            return ActionResultDTO(
+                ok: true,
+                action: "dismiss-notify",
+                detail: "isolated_dismissed",
+                app: "AgentSynapse",
+                pid: nil,
+                path: Self.notificationSinkPath()
+            )
+        }
+        guard hasBundle else {
+            return ActionResultDTO(
+                ok: false,
+                action: "dismiss-notify",
+                detail: "not_in_app_bundle",
+                app: "AgentSynapse",
+                pid: nil,
+                path: nil
+            )
+        }
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [trimmed])
+        center.removeDeliveredNotifications(withIdentifiers: [trimmed])
+        return ActionResultDTO(
+            ok: true,
+            action: "dismiss-notify",
+            detail: "dismissed",
+            app: "AgentSynapse",
+            pid: nil,
+            path: nil
+        )
+    }
+
+    static func selfTestDedupAndTargetedDismiss() -> (Bool, String) {
+        final class InMemoryBackend: SynapseNotificationBackend {
+            var delivered: [String: (title: String, subtitle: String, body: String, taskId: String?)] = [:]
+            var postCalls = 0
+            func post(identifier: String, title: String, subtitle: String, body: String, taskId: String?) -> ActionResultDTO {
+                postCalls += 1
+                delivered[identifier] = (title, subtitle, body, taskId)
+                return ActionResultDTO(ok: true, action: "notify", detail: "posted", app: "AgentSynapse", pid: nil, path: nil)
+            }
+            func dismiss(identifier: String) -> ActionResultDTO {
+                delivered.removeValue(forKey: identifier)
+                return ActionResultDTO(ok: true, action: "dismiss-notify", detail: "dismissed", app: "AgentSynapse", pid: nil, path: nil)
+            }
+        }
+        let nc = SynapseNotificationCenter()
+        let mem = InMemoryBackend()
+        nc.testBackend = mem
+        let fb1 = "synapse-fallback-taskA-att1"
+        let fb1OtherAttempt = "synapse-fallback-taskA-att2"
+        let fbOtherTask = "synapse-fallback-taskB-att1"
+        let explicitId = "synapse-explicit-taskA-exp1"
+
+        // 1) 同任务同一次投递重复兜底 -> 按唯一 ID 原地去重为 1 条
+        _ = nc.post(title: "T", subtitle: "agy -> codex", body: "first", taskId: "taskA", identifier: fb1)
+        _ = nc.post(title: "T", subtitle: "agy -> codex", body: "second", taskId: "taskA", identifier: fb1)
+        guard mem.postCalls == 2, mem.delivered.count == 1, mem.delivered[fb1]?.body == "second" else {
+            return (false, "dedup_failed")
+        }
+        // 2) 同任务另一次投递、其他任务、显式 notify 各自独立
+        _ = nc.post(title: "T", subtitle: "s", body: "other-att", taskId: "taskA", identifier: fb1OtherAttempt)
+        _ = nc.post(title: "T", subtitle: "s", body: "other-task", taskId: "taskB", identifier: fbOtherTask)
+        _ = nc.post(title: "T", subtitle: "s", body: "explicit", taskId: "taskA", identifier: explicitId)
+        guard mem.delivered.count == 4 else { return (false, "distinct_count_failed") }
+
+        // 3) 拒绝撤回显式通知 ID
+        let badDismiss = nc.dismiss(identifier: explicitId)
+        guard !badDismiss.ok, badDismiss.detail == "dismiss_requires_fallback_id", mem.delivered[explicitId] != nil else {
+            return (false, "explicit_dismiss_must_be_blocked")
+        }
+        // 4) 定向撤回 fb1 后仅移除 fb1，其余 3 条完好保留
+        let okDismiss = nc.dismiss(identifier: fb1)
+        guard okDismiss.ok,
+              mem.delivered[fb1] == nil,
+              mem.delivered[fb1OtherAttempt] != nil,
+              mem.delivered[fbOtherTask] != nil,
+              mem.delivered[explicitId] != nil else {
+            return (false, "targeted_dismiss_collateral_damage")
+        }
+        return (true, "ok")
     }
 
     // 即使 AgentSynapse.app 在前台，也强制弹出横幅并播放提示音

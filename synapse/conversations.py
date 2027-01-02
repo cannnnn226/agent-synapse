@@ -19,9 +19,9 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
-from . import config as cfg_mod, protocol, summary as summary_mod
+from . import adapters, config as cfg_mod, protocol, summary as summary_mod
 
 CONV_ID_RE = re.compile(r"^conv-[a-f0-9]{16}$")
 MSG_ID_RE = re.compile(r"^msg-[a-f0-9]{16}$")
@@ -142,6 +142,10 @@ def _sanitize_conv_messages(conv: dict[str, Any]) -> dict[str, Any]:
         for m in msgs:
             if not isinstance(m, dict):
                 continue
+            if "readbackFailure" in m:
+                safe = adapters.readback_failure_fields(m)
+                m.pop("readbackFailure")
+                m.update(safe)
             cold = m.get("coldStart")
             rdet = str(m.get("receiptDetail") or "")
             cdet = str(cold.get("detail") or "") if isinstance(cold, dict) else ""
@@ -247,6 +251,7 @@ def list_conversations(
                 "deliveryState": last_msg.get("deliveryState"),
                 "receiptVerified": last_msg.get("receiptVerified"),
                 "updatedAt": last_msg.get("updatedAt"),
+                **adapters.readback_failure_fields(last_msg),
             } if isinstance(last_msg, dict) else None,
         })
     out.sort(key=lambda item: int(item.get("updatedAt") or 0), reverse=True)
@@ -284,10 +289,11 @@ def reserve_or_dedup_message(
     explicit_title: Optional[str] = None,
     route_policy: Optional[dict[str, Any]] = None,
     idempotency_key: Optional[str] = None,
+    can_retry_deferred: Optional[Callable[[dict[str, Any]], bool]] = None,
 ) -> tuple[dict[str, Any], bool]:
     """在执行外部投递前，在对话文件锁下原子登记发送中占位或命中幂等去重。
     - 同 idempotencyKey 若方向、回复对象或正文摘要不一致，抛 ValueError('idempotency_key_conflict')；
-    - 同 idempotencyKey 若已处于 sending / delivered_verified / queued / submitted_unconfirmed / notified，返回 (existing, True) 零重发；
+    - 同 idempotencyKey 遇到在途、写后、残文或未知记录，返回 (existing, True) 零重发；
     - 同 idempotencyKey 若先前为确凿写前退避 deferred，原子将 deliveryState 置为 sending 并同步更新 taskId 为本次句柄，返回 (existing, False)。"""
     now = int(time.time())
     disp_sum, full_sum = summary_mod.extract_work_summary(body_text, explicit_title=explicit_title)
@@ -319,12 +325,17 @@ def reserve_or_dedup_message(
                         or m.get("toAgent") != ta
                         or m.get("toSession") != ts
                         or (m.get("replyToMessageId") or None) != (reply_to_message_id or None)
-                        or (body_sha and m.get("bodySha256") and m.get("bodySha256") != body_sha)
+                        or m.get("bodySha256") != body_sha
                     ):
                         raise ValueError("idempotency_key_conflict")
-                    if m.get("deliveryState") in {
-                        "sending", "delivered_verified", "queued", "submitted_unconfirmed", "notified",
-                    }:
+                    # 在锁内只放行已知的写前退避或路由拒绝。旧记录缺字段、状态冲突都不能授权补发。
+                    retryable = (
+                        m.get("deliveryState") == "deferred"
+                        and m.get("autoResendAllowed") is True
+                        and can_retry_deferred is not None and can_retry_deferred(m)
+                    ) or (m.get("deliveryState") == "rejected" and m.get("status") == "route_blocked")
+                    if (not retryable or m.get("readbackFailure") is not None or m.get("submitObserved")
+                            or m.get("receiptVerified") or m.get("receiptId") or m.get("receiptAnchor") is not None):
                         return dict(m), True
                     # 先前为写前退避 deferred 或 rejected：原地更新为本次新尝试的 taskId 与 sending 状态
                     if task_id:
@@ -481,6 +492,7 @@ def append_message(
 
 
 def _apply_receipt_fields(entry: dict[str, Any], receipt: dict[str, Any], now: int) -> None:
+    entry.update(adapters.readback_failure_fields(receipt))
     if receipt.get("taskId"):
         entry["taskId"] = str(receipt["taskId"])
     if receipt.get("status") is not None:

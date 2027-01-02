@@ -1165,7 +1165,7 @@ class TestR10RoutingColdStartExternalAndConversations(unittest.TestCase):
                     self.assertFalse(t_i["receiptVerified"])
                     self.assertFalse(t_i["submitObserved"])
                     self.assertFalse(t_i["autoResendAllowed"])
-                    self.assertEqual(t_i["deliveryState"], "submitted_unconfirmed")
+                    self.assertEqual(t_i["deliveryState"], "unsubmitted_residue")
                     self.assertEqual([c[1] for c in calls_i], ["bg-send"])
                     # 外部出现同文后手动复核与启动恢复均绝不认领、绝不重发
                     self._append_codex_user(t_i["lastWakeMessage"])
@@ -1342,9 +1342,9 @@ class TestR10RoutingColdStartExternalAndConversations(unittest.TestCase):
             ("preflight_draft_not_empty", "deferred_draft", "deferred", True),
             ("preflight_draft_has_attachments", "deferred_draft", "deferred", True),
             ("preflight_session_not_matched", "deferred_window_mismatch", "deferred", True),
-            ("write_unverified_attachments_changed", "deferred_no_flash", "submitted_unconfirmed", False),
-            ("write_unverified_session_changed", "deferred_no_flash", "submitted_unconfirmed", False),
-            ("text_truncated_or_mismatch", "deferred_no_flash", "submitted_unconfirmed", False),
+            ("write_unverified_attachments_changed", "unsubmitted_residue", "unsubmitted_residue", False),
+            ("write_unverified_session_changed", "unsubmitted_residue", "unsubmitted_residue", False),
+            ("text_truncated_or_mismatch", "unsubmitted_residue", "unsubmitted_residue", False),
         ]
         for idx, (detail, exp_status, exp_delivery, exp_resend) in enumerate(cases, start=1):
             with self.subTest(detail=detail):

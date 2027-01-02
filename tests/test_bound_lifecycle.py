@@ -12,18 +12,13 @@ from unittest.mock import patch
 from synapse import bound_session as bound
 
 
-class BoundLifecycleTest(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
-        env = patch.dict(os.environ, SYNAPSE_HOME=tmp.name)
-        env.start()
-        self.addCleanup(env.stop)
-        self.session = "ses_original"
+class InMemoryOpenCode:
+    """模拟已绑定的会话，仅在传入的隔离目录里登记。"""
+
+    def init_session(self, home: Path, session: str):
+        self.home = home
+        self.session = session
         self.agent = "opencode"
-        self.task = {"callerAgent": self.agent, "callerSession": self.session, "task": "request-a"}
-        self.binding = self.bind()
         self.posts = []
         self.identity_reads = 0
 
@@ -48,6 +43,19 @@ class BoundLifecycleTest(unittest.TestCase):
         if route.endswith("/message"):
             return list(self.posts)
         return next((record for record in self.posts if route.endswith("/" + record["id"])), {})
+
+
+class BoundLifecycleTest(InMemoryOpenCode, unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        env = patch.dict(os.environ, SYNAPSE_HOME=tmp.name)
+        env.start()
+        self.addCleanup(env.stop)
+        self.init_session(self.home, "ses_original")
+        self.task = {"callerAgent": self.agent, "callerSession": self.session, "task": "request-a"}
+        self.binding = self.bind()
 
     def send(self, api=None, **options):
         return bound.deliver_to_bound_session(dict(self.task, **options), "probe", api_override=api or self.api)

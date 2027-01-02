@@ -25,6 +25,7 @@ class TestReceiptRecovery(unittest.TestCase):
         self.addCleanup(self.fx.tearDown)
         self.log = self.fx._create_agy_session("lead")
         self.commands = []
+        self.dismissed = []
         self.reply = "submit_unconfirmed"
         self.suffix = None
         self.flash = False
@@ -54,6 +55,9 @@ class TestReceiptRecovery(unittest.TestCase):
         return step
 
     def _execute(self, command, **_):
+        if len(command) > 1 and command[1] == "dismiss-notify":
+            self.dismissed.append(command)
+            return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True}), "")
         self.commands.append(command)
         if command[1] in ("app-server", "wait-idle"):
             return subprocess.CompletedProcess(command, 0, "", "")
@@ -185,12 +189,13 @@ class TestReceiptRecovery(unittest.TestCase):
         for detail in ("session_not_matched", "draft_has_attachments", "draft_not_empty", "draft_check_unreadable",
                        "react_requires_active_window", "write_unverified_attachments_changed",
                        "write_unverified_session_changed", "write_unverified_empty", "submit_unconfirmed", "future_error"):
+            expected_ds = "unsubmitted_residue" if detail.startswith("write_unverified_") else "submitted_unconfirmed"
             with self.subTest(detail=detail):
                 self.commands.clear()
                 self.reply = detail
                 head, last = self._pair(detail, strict=False)
                 task = bus.run_protocol_worker(last)
-                self.assertEqual(task["deliveryState"], "submitted_unconfirmed")
+                self.assertEqual(task["deliveryState"], expected_ds)
                 self.assertFalse(task["autoResendAllowed"])
                 self.assertIn("receiptBaseline", task)
                 self.assertFalse(self._retry(last)["receiptVerified"])
@@ -199,9 +204,9 @@ class TestReceiptRecovery(unittest.TestCase):
                 self._append(task["lastWakeMessage"])
                 for mcp in (True, False):
                     recovered = self._retry(last, mcp)
-                    # R10-EXTRA：裸 submit_unconfirmed、写中止与未证实错误均无明确通道清空证据，绝不认领外部同文且绝不重发
+                    # R10-EXTRA/R15fix：裸 submit_unconfirmed、写中止残文与未证实错误均无明确通道清空证据，绝不认领外部同文且绝不重发
                     self.assertFalse(recovered["receiptVerified"])
-                    self.assertEqual(recovered["deliveryState"], "submitted_unconfirmed")
+                    self.assertEqual(recovered["deliveryState"], expected_ds)
                     self.assertEqual(recovered["receiptDetail"], "unproven_submit_cannot_claim_external_match")
                 self.assertEqual(len(self.commands), 1)
                 self.assertFalse(self._view(detail)["wakeDelivered"])

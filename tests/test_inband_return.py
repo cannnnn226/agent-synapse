@@ -227,19 +227,9 @@ class TestInBandResultReturn(unittest.TestCase):
         self.assertFalse(self.notify_sink.exists())
         return prep["task"], prep, counters
 
-    def test_mcp_tool_count_unchanged_and_schema_parity(self) -> None:
-        tools = mcp_server.tool_definitions()
-        self.assertEqual(len(tools), 17)
-        by_name = {t["name"]: t for t in tools}
-        # 仅支持原请求直返的 synapse_prepare 声明 returnVia；synapse_run 等其他工具绝不宣告该字段
-        tools_with_return_via = [t["name"] for t in tools if "returnVia" in (t.get("inputSchema", {}).get("properties") or {})]
-        self.assertEqual(tools_with_return_via, ["synapse_prepare"])
-        self.assertNotIn("returnVia", by_name["synapse_run"]["inputSchema"]["properties"])
-        self.assertEqual(by_name["synapse_prepare"]["inputSchema"]["properties"]["returnVia"]["enum"], ["auto", "wake", "inline"])
-        self.assertEqual(by_name["synapse_prepare"]["inputSchema"]["properties"]["returnVia"]["default"], "auto")
-        self.assertIn("waitSeconds", by_name["synapse_result"]["inputSchema"]["properties"])
-
-        # synapse_run 显式传 inline 或非法 returnVia 必须在任何协议调用前明确拒绝；省略或显式传 wake 保持兼容
+    def test_protocol_run_rejects_inline_and_invalid_return_via_and_keeps_wake_compat(self) -> None:
+        # MCP 工具全集与 returnVia/waitSeconds schema 契约已归并至 test_r16_mcp_guidance_and_no_skill_e2e::test_01；
+        # 此处专注验证 synapse_run 显式传 inline 或非法 returnVia 必须在任何协议调用前明确拒绝，且省略或显式传 wake 保持兼容。
         cfg = cfg_mod.load_config()
         cfg["agentWakeModes"]["opencode"] = "acp"
         cfg["acpCommands"]["opencode"] = ["fake-opencode-acp"]

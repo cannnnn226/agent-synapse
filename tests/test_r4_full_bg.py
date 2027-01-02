@@ -364,7 +364,7 @@ class TestR4TerminalBgAndAuthoritativeReceipt(unittest.TestCase):
         lock = threading.Lock()
 
         def concurrent_bg_send(cmd, **kw):
-            barrier.wait(timeout=3)
+            barrier.wait(timeout=8)
             with lock:
                 if not appended["done"]:
                     appended["done"] = True
@@ -393,9 +393,14 @@ class TestR4TerminalBgAndAuthoritativeReceipt(unittest.TestCase):
                 )
             )
             t1.start(); t2.start(); t1.join(); t2.join()
+        self.assertEqual(len(out_pair), 2, f"expected 2 concurrent outputs: {out_pair!r}")
+        self.assertTrue(all("error" not in r for r in out_pair), f"unexpected concurrent error: {out_pair!r}")
         verified_cnt = sum(1 for r in out_pair if r.get("receiptVerified") is True)
-        self.assertEqual(verified_cnt, 0)
-        self.assertTrue(all(r.get("receiptDetail") == "ambiguous_concurrent_or_serial_receipt" for r in out_pair))
+        self.assertEqual(verified_cnt, 0, f"unexpected verified receipt in concurrent same-text pair: {out_pair!r}")
+        self.assertTrue(
+            all(r.get("receiptDetail") == "ambiguous_concurrent_or_serial_receipt" for r in out_pair),
+            f"unexpected receiptDetail in concurrent same-text pair: {out_pair!r}",
+        )
 
         # 3b) 同名 Barrier 跨发起会话隔离：A 建组，B 复用同名组 -> group_caller_mismatch
         self._create_agy_session("agy-other")

@@ -731,12 +731,13 @@ class TestSynapseE2ERegressions(unittest.TestCase):
         self.assertFalse(r_mcp["isError"])
         self.assertTrue(bus.load_task(r_mcp["data"]["task"]).get("noFlash"))
 
-        # 3) 7 成员 UUID 组通知与 fallback_notify 均不截断短 ID
+        # 3) 7 成员 UUID 组回传：原会话结构化回传正文保留全部 7 项可查短 ID；
+        #    系统兜底通知（missing_gui_bin_or_app 与 missing_session_locator 两条路径）仅展示人类可读完成/异常数与查看入口，不泄组名/任务号/CLI命令
         gid = "grp-r2-7m"
         tids: list[str] = []
-        notices: list[str] = []
+        notices: list[tuple[str, str, str]] = []
         with mock.patch.object(adapters, "find_gui_bin", return_value=None), \
-             mock.patch.object(adapters, "send_macos_notification", side_effect=lambda *a, **kw: notices.append(a[2]) or True):
+             mock.patch.object(adapters, "send_macos_notification", side_effect=lambda *a, **kw: notices.append((a[0], a[1], a[2])) or True):
             for idx in range(1, 8):
                 sid = f"c0de000{idx}-0000-4000-8000-00000000000{idx}"
                 res_m = acp_client.ProtocolRunResult(ok=True, transport="cli", text=f"OK{idx}", session_id=sid)
@@ -746,9 +747,57 @@ class TestSynapseE2ERegressions(unittest.TestCase):
                         wake_mode="app", group_id=gid, group_size=7, background=False,
                     )
                 tids.append(r["task"])
-        self.assertEqual(len(notices), 1)
+        last_group_task = bus.load_task(tids[-1])
+        in_session_msg = str(last_group_task.get("lastWakeMessage") or "")
         for tid_item in tids:
-            self.assertIn(tid_item[:8], notices[0])
+            self.assertIn(tid_item[:8], in_session_msg, "原会话内结构化组回传必须保留全部 7 项可查短 ID")
+        self.assertEqual(len(notices), 1)
+        t_gui, sub_gui, body_gui = notices[0]
+        self.assertIn("汇总回传已就绪", t_gui)
+        self.assertIn("共 7 项任务", body_gui)
+        self.assertIn("已完成 7 项", body_gui)
+        self.assertIn("查看", body_gui)
+        combined_gui = f"{t_gui} {sub_gui} {body_gui}"
+        self.assertNotIn(gid, combined_gui)
+        self.assertNotIn("synapse result", combined_gui)
+        self.assertNotIn("synapse group-status", combined_gui)
+        self.assertNotIn("[synapse:", combined_gui)
+        for tid_item in tids:
+            self.assertNotIn(tid_item[:8], combined_gui)
+
+        # 同期验证 missing_session_locator 路径：原会话正文保留 7 项短 ID，系统兜底通知只含完成数与查看入口
+        gid2 = "grp-r2-7m-noloc"
+        tids2: list[str] = []
+        notices2: list[tuple[str, str, str]] = []
+        with mock.patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
+             mock.patch.object(adapters, "_resolve_caller_session_title", return_value=""), \
+             mock.patch.object(adapters, "send_macos_notification", side_effect=lambda *a, **kw: notices2.append((a[0], a[1], a[2])) or True):
+            for idx in range(1, 8):
+                sid = f"d0de000{idx}-0000-4000-8000-00000000000{idx}"
+                res_m = acp_client.ProtocolRunResult(ok=True, transport="cli", text=f"OK{idx}", session_id=sid)
+                with mock.patch.object(acp_client, "execute_protocol_prompt", return_value=res_m):
+                    r = bus.run_protocol_dispatch(
+                        "opencode", f"m{idx}", caller_spec="agy:lead",
+                        wake_mode="app", group_id=gid2, group_size=7, background=False,
+                    )
+                tids2.append(r["task"])
+        in_session_msg2 = str(bus.load_task(tids2[-1]).get("lastWakeMessage") or "")
+        for tid_item in tids2:
+            self.assertIn(tid_item[:8], in_session_msg2)
+        self.assertEqual(len(notices2), 1)
+        t_loc, sub_loc, body_loc = notices2[0]
+        self.assertIn("汇总回传已就绪", t_loc)
+        self.assertIn("缺少会话定位条件", t_loc)
+        self.assertIn("共 7 项任务", body_loc)
+        self.assertIn("已完成 7 项", body_loc)
+        self.assertIn("查看", body_loc)
+        combined_loc = f"{t_loc} {sub_loc} {body_loc}"
+        self.assertNotIn(gid2, combined_loc)
+        self.assertNotIn("synapse result", combined_loc)
+        self.assertNotIn("synapse group-status", combined_loc)
+        self.assertNotIn("[synapse:", combined_loc)
+        for tid_item in tids2:
+            self.assertNotIn(tid_item[:8], combined_loc)
 
     def test_r3_cli_run_no_flash_late_worker_error_and_codex_error_reason(self) -> None:
         # 1) CLI `synapse run --no-flash` 持久化 noFlash=True 并在真实回传链路中严禁切窗（断言后台命令与禁前台命令）
@@ -831,20 +880,32 @@ class TestSynapseE2ERegressions(unittest.TestCase):
             ("ambiguous_window_title", "deferred_no_flash"),
             ("session_not_matched", "deferred_window_mismatch"),
             ("draft_check_unreadable", "deferred_no_flash"),
-            ("text_truncated_or_mismatch", "deferred_no_flash"),
+            ("text_truncated_or_mismatch", "unsubmitted_residue"),
+            ("write_unverified_unreadable", "unsubmitted_residue"),
             ("submit_unconfirmed", "deferred_no_flash"),
             ("rpc_response_lost", "deferred_no_flash"),
             ("rpc_write_partial", "deferred_no_flash"),
         ]
         for detail, expected_status in guarded_details:
             calls: list[list[str]] = []
+            response = {"ok": False, "detail": detail}
+            if detail == "write_unverified_unreadable":
+                response["readbackFailure"] = {
+                    "phase": "prefix", "cause": "projection_blocks_mismatch",
+                    "postedUTF16": 152, "topUTF16": 151, "paragraphCount": 4,
+                }
             with mock.patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
-                 mock.patch.object(adapters, "_run", side_effect=lambda c, timeout=30: calls.append(list(c)) or subprocess.CompletedProcess(c, 1, json.dumps({"ok": False, "detail": detail}), "")), \
+                 mock.patch.object(adapters, "_run", side_effect=lambda c, timeout=30: calls.append(list(c)) or subprocess.CompletedProcess(c, 1, json.dumps(response), "")), \
                  mock.patch.object(adapters, "send_macos_notification", return_value=True):
                 r_cli = _run_cli(["send", "--to", "zcode:zc-a", "--text", "hello", "--no-flash"])
                 r_mcp = _run_mcp("synapse_send", {"to": "zcode:zc-a", "text": "hello", "noFlash": True})
             self.assertEqual(r_cli["data"]["status"], expected_status, detail)
             self.assertEqual(r_mcp["data"]["status"], expected_status, detail)
+            if "readbackFailure" in response:
+                for result in (r_cli["data"], r_mcp["data"]):
+                    self.assertEqual(result["readbackFailure"], response["readbackFailure"])
+                    self.assertFalse(result["autoResendAllowed"])
+                    self.assertFalse(result["submitObserved"])
             self.assertEqual([c[1] for c in calls], ["bg-send", "bg-send"], detail)
             for cmd in calls:
                 self.assertIn("--no-flash", cmd)

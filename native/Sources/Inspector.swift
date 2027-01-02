@@ -87,6 +87,43 @@ struct ActionResultDTO: Codable {
     let app: String?
     let pid: Int32?
     let path: String?
+    let sessionSwitched: Bool?
+    let originalSessionRestored: Bool?
+    let restoreVerified: Bool?
+    let originalSessionLabel: String?
+    let switchDecision: String?
+    let restoreDetail: String?
+    let readbackFailure: AXTreeReader.ReadbackFailure?
+
+    init(
+        ok: Bool,
+        action: String,
+        detail: String?,
+        app: String?,
+        pid: Int32?,
+        path: String?,
+        sessionSwitched: Bool? = nil,
+        originalSessionRestored: Bool? = nil,
+        restoreVerified: Bool? = nil,
+        originalSessionLabel: String? = nil,
+        switchDecision: String? = nil,
+        restoreDetail: String? = nil,
+        readbackFailure: AXTreeReader.ReadbackFailure? = nil
+    ) {
+        self.ok = ok
+        self.action = action
+        self.detail = detail
+        self.app = app
+        self.pid = pid
+        self.path = path
+        self.sessionSwitched = sessionSwitched
+        self.originalSessionRestored = originalSessionRestored
+        self.restoreVerified = restoreVerified
+        self.originalSessionLabel = originalSessionLabel
+        self.switchDecision = switchDecision
+        self.restoreDetail = restoreDetail
+        self.readbackFailure = readbackFailure
+    }
 }
 
 // MARK: - 权限检测
@@ -168,6 +205,19 @@ enum WindowInspector {
         let screens = NSScreen.screens
         var results: [WindowDTO] = []
 
+        let matchingKnownPids: Set<Int32>? = {
+            guard let f = appFilter, !f.isEmpty, let expectedBid = expectedBundleId(forAppName: f) else {
+                return nil
+            }
+            let pids = NSWorkspace.shared.runningApplications
+                .filter {
+                    !$0.isTerminated
+                        && Darwin.kill($0.processIdentifier, 0) == 0
+                        && ($0.bundleIdentifier ?? "").caseInsensitiveCompare(expectedBid) == .orderedSame
+                }
+                .map(\.processIdentifier)
+            return Set(pids)
+        }()
         let resolvedFilterPid: Int32? = {
             guard let f = appFilter, !f.isEmpty else { return nil }
             return resolveApp(name: f, pid: nil)?.processIdentifier
@@ -202,7 +252,12 @@ enum WindowInspector {
                 isOnScreen: onScreen,
                 displayIndex: displayIdx
             )
-            if matches(dto, appFilter: appFilter, titleFilter: titleFilter)
+            if let validPids = matchingKnownPids {
+                // 对已知内置宿主严格按真实 CFBundleIdentifier 校验所属进程，拒绝同名假宿主窗口混入
+                if validPids.contains(dto.pid) && matches(dto, appFilter: nil, titleFilter: titleFilter) {
+                    results.append(dto)
+                }
+            } else if matches(dto, appFilter: appFilter, titleFilter: titleFilter)
                 || (resolvedFilterPid != nil && dto.pid == resolvedFilterPid && matches(dto, appFilter: nil, titleFilter: titleFilter)) {
                 results.append(dto)
             }
@@ -229,22 +284,83 @@ enum WindowInspector {
         return 0
     }
 
+    private static let knownBundleIds: [String: String] = [
+        "antigravity": "com.google.antigravity",
+        "chatgpt": "com.openai.codex",
+        "codex": "com.openai.codex",
+        "zcode": "dev.zcode.app",
+        "claude": "com.anthropic.claudefordesktop",
+        "grok build": "com.todesktop.230313mzl4w4u92",
+        "cursor": "com.todesktop.230313mzl4w4u92",
+        "devin": "com.exafunction.windsurf",
+        "windsurf": "com.exafunction.windsurf",
+    ]
+
+    static func expectedBundleId(forAppName name: String) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.hasSuffix(".app") ? String(trimmed.dropLast(4)) : trimmed
+        return knownBundleIds[normalized]
+    }
+
+    static func isPidAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        if Darwin.kill(pid, 0) == 0 {
+            return true
+        }
+        return errno == EPERM
+    }
+
+    static func appMatchesName(_ app: NSRunningApplication, name: String) -> Bool {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return true }
+        let bid = app.bundleIdentifier ?? ""
+        // 已知宿主必须严格匹配权威 CFBundleIdentifier，严禁将同名假宿主或无 Bundle ID 进程误认为真实宿主
+        if let expectedBid = expectedBundleId(forAppName: clean) {
+            return !bid.isEmpty && bid.caseInsensitiveCompare(expectedBid) == .orderedSame
+        }
+        let loc = app.localizedName ?? ""
+        let bundleBase = app.bundleURL?.deletingPathExtension().lastPathComponent ?? ""
+        let exeBase = app.executableURL?.lastPathComponent ?? ""
+        let cleanBase = clean.lowercased().hasSuffix(".app") ? String(clean.dropLast(4)) : clean
+        if loc.caseInsensitiveCompare(cleanBase) == .orderedSame
+            || bundleBase.caseInsensitiveCompare(cleanBase) == .orderedSame
+            || exeBase.caseInsensitiveCompare(cleanBase) == .orderedSame {
+            return true
+        }
+        return loc.localizedCaseInsensitiveContains(cleanBase)
+            || bundleBase.localizedCaseInsensitiveContains(cleanBase)
+            || bid.localizedCaseInsensitiveContains(cleanBase)
+    }
+
     static func resolveApp(name: String?, pid: Int32?) -> NSRunningApplication? {
         if let pid, pid > 0 {
-            return NSRunningApplication(processIdentifier: pid)
+            guard isPidAlive(pid),
+                  let app = NSRunningApplication(processIdentifier: pid),
+                  !app.isTerminated else {
+                return nil
+            }
+            if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard appMatchesName(app, name: name) else {
+                    return nil
+                }
+            }
+            return app
         }
-        guard let name, !name.isEmpty else { return nil }
-        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
+        guard let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy != .prohibited && !$0.isTerminated && isPidAlive($0.processIdentifier)
+        }
+        if let expectedBid = expectedBundleId(forAppName: name) {
+            return apps.first(where: { ($0.bundleIdentifier ?? "").caseInsensitiveCompare(expectedBid) == .orderedSame })
+        }
+        let cleanBase = name.lowercased().hasSuffix(".app") ? String(name.dropLast(4)) : name
         if let exact = apps.first(where: {
-            ($0.localizedName ?? "").caseInsensitiveCompare(name) == .orderedSame
-                || ($0.bundleURL?.deletingPathExtension().lastPathComponent ?? "").caseInsensitiveCompare(name) == .orderedSame
+            ($0.localizedName ?? "").caseInsensitiveCompare(cleanBase) == .orderedSame
+                || ($0.bundleURL?.deletingPathExtension().lastPathComponent ?? "").caseInsensitiveCompare(cleanBase) == .orderedSame
         }) {
             return exact
         }
-        return apps.first(where: {
-            ($0.localizedName ?? "").localizedCaseInsensitiveContains(name)
-                || ($0.bundleURL?.deletingPathExtension().lastPathComponent ?? "").localizedCaseInsensitiveContains(name)
-                || ($0.bundleIdentifier ?? "").localizedCaseInsensitiveContains(name)
-        })
+        return apps.first(where: { appMatchesName($0, name: name) })
     }
 }

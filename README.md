@@ -28,10 +28,7 @@
 
 1. **跨 Agent 派单**时，`run` 用 CLI / ACP 执行任务，`prepare` + `confirm` 跟踪已发到原会话的任务，`send` 单向发送，不启动监听。支持向同一 Agent 派单，`prepare` 通过 `depth` 限制嵌套深度。
 2. **按用途选通道**时，协议执行用 `--transport`。单向投递用 `--mode`，任务回传用 `--wake-mode`。可选原窗口 `app`、终端 `tui`、原生 `cli` 或系统通知 `notify`。Codex 默认和 `cli` 回传走 `codex_queue`，通过参数或配置选 `app` 才走桌面。`run --background` 默认仅通知。
-3. **温和桌面接管 & 硬安全护栏**：
-   - 回传前通过 macOS 原生 `CGEventSourceSecondsSinceLastEventType` 检测键鼠空闲（默认 ≥ 2 秒），并经原生 AX 辅助功能树核查输入框草稿（`draft-check`）；**用户正在打字或输入框有草稿时绝不抢焦点、绝不覆盖草稿**，柔和退避为系统通知并支持 `synapse wake-retry`。
-   - **方向边界透明**：发往 Codex 走原生队列（全程零切窗）；发往 Electron 桌面 App（如 Antigravity）在窗口非激活时受 Chromium 限制会先等空闲再微闪 ~0.25 秒发送并立刻还原原前台窗口；如需严格禁止切窗，可传 `--no-flash` / `noFlash: true` 直接退避为系统通知。
-   - 终端新标签跳转内置 **AX 实证安全闸**：未确认真正打开新标签或新窗口时立刻中止，绝不向用户当前正在跑任务的终端窗格误输入命令。
+3. 桌面投递**仅尝试后台安全通道，绝不降级到非原子前台切窗或剪贴板粘贴**。先校验目标窗口、会话归属、空草稿与无附件（仅当目标 App 在前台时叠加键鼠空闲与并发输入监测，其他前台应用操作不误拦后台目标），写中逐块校验前缀与防覆写（内置 ProseMirror / ChatGPT / Antigravity / ZCode 富文本长文读回等价归一化，兼容空段换行折叠、尾 `<br>`、NBSP、零宽锚点与异步回显滞后，避免 128 字边界误报；真实覆盖、改稿、插附件、切会话、真截断或 AX 不可读仍严格中止且零盲删），提交前核对精确正文，提交后返回 `submit_unconfirmed_<transport>_cleared` 交由外层权威会话日志核验唯一实收；前台目标宿主绝不自动切会话，仅在后台目标满足无激活、无剪贴板读写、无草稿与附件且目标与原会话均唯一可识别并可恢复时，才允许后台临时切往目标投递并自动切回原会话核实恢复；失败原因严格区分「未提交残文」「提交未知需复核」「写前不可重试退避」与「写前可重试退避」，未提交残文绝不误标「待重试」；传入 `--strict-atomic` 时则对共享编辑器直接写前安全退避（`preflight_shared_editor_non_atomic_submit`）。`no_composer_found`、`no_ax_windows`、`preflight_react_requires_active_window` 等失败路径一律在写入前退避，零切窗、零写入、零剪贴板读写。`send`、`prepare` 和 `run` 均支持 `--no-flash`（MCP 传 `noFlash: true`）。
 4. **监听任务**从 `prepared` 进入 `watching`、`working`，记录 `stop`、`error` 或 `interrupted`。`--stall-timeout` 可触发 `needs_input` 提醒。同一发起会话用 `--group` 和 `--group-size` 将多个任务合成一份完成摘要。
 5. **只读验收**时，唤醒用固定模板和任务 ID，回复正文留给发起方通过 `synapse result` 校验后读取。外部返回的文本仍应当作不可信输入。
 6. **原生神经突触控制台（`AgentSynapse.app`）**：
@@ -48,9 +45,14 @@
 | `deliveryState` | 含义与处理 |
 | --- | --- |
 | `delivered_verified` | 同时有 `receiptVerified=true` 才表示原会话已收录这条消息。任务是否完成、结果是否正确要另查 `status` 和 `result`。 |
+| `waiting_target` | 桌面 App 写前零输入安全等待（如前台目标窗口正显示其他会话，或后台原会话不可安全切回，或存在草稿/附件/忙状态）：不切窗、不碰当前会话草稿与剪贴板、不新建重复任务；由独立锁保护的后台渐进退避循环（`0.35s→0.5s→1.0s→2.0s`）持续检查，目标会话自然就绪且预检全部通过后由 Synapse 自身单次交付、权威实收并自动 `confirm`，支持超时与两阶段写边界取消（写前取消零发送，跨写边界在途取消或崩溃重启仅只读复核、绝不重复投递）；写后未知或丢回执绝不进入等待。 |
 | `queued` / `submitted_unconfirmed` | 已排队或可能已写入。保留返回的标识，只复核原会话，禁止自动补发或换通道再发。 |
 | `deferred` | 查看 `receiptDetail`。确凿写入前退避的任务不会残留阻碍后续同文原生实收的在途记录，也不得通过 `wake-retry` 或重启复核认领外部同文消息；未提交残文（写中中止，输入框可能遗留文本但未触发提交）会单独归类，严禁误判为「待重试」或自动重发；仅允许重试（`autoResendAllowed=true`）的写前退避任务，解除草稿或定位问题后才可重新尝试。 |
 | `notified` | 已发系统提醒，不代表 Agent 收到。回退通知也不能替代原会话回执。 |
+
+桌面后台投递会核对窗口、原会话、空草稿和附件，逐块检查正文，提交前再次核对选区与内容。只有目标 App 在前台时才避让键鼠操作，在其他 App 打字不会阻止后台投递。共享输入框的最后一次读取与提交无法原子完成。要求严格原子性时，传 `--strict-atomic` 可在写入前拒绝这类操作（`preflight_shared_editor_non_atomic_submit`）。
+
+写前无法确认目标时返回 `deferred`。写入后遇到内容变化、超时或提交结果不明时，不删除残文，不盲目重发，也不切到前台补发。提交后需连续两次读到空输入框，才会生成本次提交证明。后台提交后若编辑器失焦，Synapse 会在原窗口、原会话里只读复核。ChatGPT 若替换输入框，还必须核对新出现的用户消息。遇到残文或提交结果不明时，普通 `send`（无会话字段）、`newConversation=true` 与已有对话重复使用同一幂等键均按发起方隔离并稳定复用原请求标识（不二次投递、不重复建会话），保留明确可重试的写前退避与无键行为。另须核实原会话中唯一匹配的用户消息，才能确认实收。详见 [ChatGPT 长文与同轮插话回执](docs/r18-receipt.md)。`synapse gui bg-send --dry-run` 只读预检，`--no-submit` 用于试写核验和受保护的清理。
 
 对 AGY、Codex、ZCode 和 Claude，`send` 和任务回传会在发送前尝试记录会话位置。遇到原生提交未确认或 `rpc_response_lost` 时，总线只读检查原会话中从该位置起新增的用户消息。归属明确、正文 SHA-256 相符且可以唯一认领才确认。`send` 发送前会去掉正文首尾空白，核验时按实际发出的正文比较，保留实收消息的空白差异。缺少基线、存储被替换、重复或归属不清均不能确认。复核发现迟到的重复消息时，会返回 `late_duplicate_detected`，该次复核不再确认实收。
 
@@ -91,6 +93,10 @@
 | **iTerm2** | JXA 分两次写正文和回车，要求完整回显，并在每次写入前复核窗格与输入。仅模拟验证，图形宿主未测。 |
 | **Terminal.app** | 写入前二次枚举，按 TTY 定向执行 `do script`，没有正文与回车之间的独立复核。仅模拟验证，图形宿主未测。 |
 | **Ghostty / Wave / Warp** | 普通窗格缺少草稿或归属证明，Ghostty 通常返回 `terminal_state_unverifiable`，Wave / Warp 返回 `terminal_bg_unsupported_host`。已绑定的 OpenCode 走回环服务，不操作外层终端。三款图形宿主均未验证实收。 |
+
+**仍有并发风险。** 宿主读取和写入无法原子完成。最后一次核验与发键之间，用户仍可能切换会话、改动草稿或添加附件。错文可能已经提交，事后复核只能拒绝确认，无法撤回。写入后读不到正文或只读到一部分时，输入框也可能留下文本，请先检查原会话和草稿。
+
+Antigravity 候投任务若停在 `unsubmitted_residue`，请勿直接重发。经用户明确授权，`retract-residue` 可用原任务的 32 位 ID 和带标记的原始载荷核验残文。先用 `--dry-run` 做只读检查。只有原会话未产生新记录、派单与在途证据一致、后台唯一输入框和实际选区逐字匹配时，才允许单次撤回。该动作不触发重发，不改写原单的失败记录。若上次已确认因失焦在删除前中止、未核实全选，且原任务仍未提交，只有用户再次明确授权后，才能用原中止记录的摘要再尝试一次。原记录保留，结果另存。未知状态、已删除、选区或内容变化一律停手。再次授权时可明确允许后台临时访问目标会话。仅限原会话可安全恢复且无草稿，操作后复核切回结果。只读检查不切会话。若临时访问时目标页将空光标重置到开头，即便正文一致也会停止撤回。两次快照一致后尝试恢复访问前的会话。只有用户另外确认当前页的开头空光标，才可在该页按原凭据核验这个位置。此时禁止自动切页，仍共用同一次撤回机会。
 
 ---
 
@@ -214,6 +220,8 @@ synapse group-status g1
 
 - **用户配置为唯一权威**：在 `~/.agent-synapse/config.json`（或桌面控制台）中为各 Agent 配置的方式（`app` / `tui` / `cli` / `acp` / `notify`）、目标 App、终端与禁用状态，在 `CLI`、`MCP`、`App`、后台 worker、重试和恢复所有入口强制生效。发起方传入冲突参数（如对配置为 `app` 的目标调用 `run --transport cli` 或 `send --mode cli`）、或历史遗留任务与现行配置冲突时，直接返回 `route_blocked`（`route_policy_blocked:*`），零进程启动、零静默降级；任务结果仍可通过 `synapse result` 与监控台只读获取。
 - **外部消息隔离边界**：Synapse 仅对由 Synapse 实际投递并记录提交证明的任务和消息执行确认与实收核验——未由 Synapse 投递的 `prepared` 准备单在显式路由配置下禁止被外部同文 `confirm`，无驱动提交证据的超时/写中止禁止认领外部同文事件；外部工具或人工操作本身不受 Synapse 管控。
+- **受控冷启动**。内置宿主按实际 `CFBundleIdentifier` 核验身份。支持隐藏启动的宿主可用 `launch-app --no-activate --wait-composer`。如果目标在后台，侧栏能唯一定位原会话且草稿与附件检查通过，可切入原会话，核验输入框并在安全时切回。目标在前台时不自动切换会话。严格模式发现激活、焦点变化、焦点证据缺失或启动回执不明时，在写前停止。传 `--no-launch` 可禁止启动。
+- **反重力未开窗**。打包版建窗时可能调用 `app.dock.show()` 并自行激活。`--no-flash` 下不会启动或重开它。原生启动预检会返回 `preflight_cold_start_focus_risk_no_flash` 或 `preflight_windowless_reopen_focus_risk_no_flash`。允许启动、等待时间为正且能定位原会话时，`send` 和 `reply` 能保留原单，只读等待用户自然开窗。看到 `waiting_target` 表示尚未发送，切勿另发一单。就绪后会刷新实收基线并核验进程、原会话、权限和截止时间。详见 [等待、取消与恢复](docs/r18-cold.md)。
 
 ### 同一对话多轮双向通信
 
@@ -259,6 +267,11 @@ synapse result "$TASK_ID" --from "codex:$CODEX_SID" --wait 120
 ```
 
 MCP 同构用法（复用现有 17 个工具）：`synapse_prepare(...)`（默认 `returnVia="auto"`，或显式 `returnVia="inline"`）→ `synapse_send(...)` → `synapse_confirm(task=..., from=...)` → `synapse_result(task=..., from=..., waitSeconds=120)`。
+
+- **等待目标会话就绪**。桌面派单、单向消息和回复共用同一套等待规则。默认最多等待 600 秒。设置 `waitTimeoutSeconds=0` 时只立即尝试一次。
+  - **前台绝不代切，后台可恢复切换**：当目标桌面 App（Antigravity / ZCode / ChatGPT / Claude）处于前台并停留在其他会话 A、或存在写前零输入阻塞（草稿/附件/忙）、或原会话不可识别/歧义时，Synapse 零切窗、零修改 A 草稿与剪贴板、不引入全局键鼠空闲门槛，在同一任务上落盘 `waiting_target` 并在 B 自然切回且全部预检通过后自动单次交付、权威实收、自动 `confirm`，客户端无需重发即可通过 `result(waitSeconds)` 直接取回终答；仅当目标 App 在后台且无激活、无剪贴板读写、无草稿与附件、目标唯一可信且原会话唯一可识别并可恢复全部满足时，才可后台临时切往 B 投递并自动切回原会话 A 且核实恢复（一旦切中用户接手转前台、主动选第三会话或出现草稿/附件则立即止步、绝不抢回）。
+  - **富文本长文等价读回与未提交残文分类**：长文逐块写入内置 ProseMirror / ChatGPT / Antigravity / ZCode 富文本 AX 读回等价归一化（兼容 `\n\n→\n` 空段折叠、尾 `<br>`、NBSP、零宽锚点与异步回显滞后，消除 128 字边界误报），同时严守真实覆盖/用户改稿/插附件/切会话/真截断/AX 不可读即刻中止、零提交、零盲删；监控台与返回状态精确区分「未提交残文」「提交未知复核」「写前不可重试退避」与「写前可重试退避」，未提交残文绝不误标「待重试」。
+  - **两阶段写边界取消与跨边界崩溃防重发**：等待中取消区分写前取消（零发送）与跨过写边界后的在途取消（保留投递审计、严禁二次重发），严守截止时间；若等待进程在跨写边界后发生异常退出或 `SIGKILL` 崩溃，重启恢复与并发锁严格禁止盲目重发，仅做只读权威实收复核，并实时响应禁用/路由变更与冷启拒发。
 
 ### 路由与终端配置（也可在控制台 App 中可视化配置）
 
@@ -320,12 +333,18 @@ synapse prune --days 7 --max-count 100     # 按自定义策略清理
 
 ## 本地测试与验证
 
-```bash
-# 1. 原生 Swift 桌面引擎离线自测（8 项）
-synapse gui --selftest
+从仓库根目录运行。默认命令全量运行隔离 Python 套件、内存 AX 决策回归和原生自测（零焦点打扰、绝不操作用户桌面或真实发信）；独立 Electron 离线收件、真实宿主只读证据验收、运行态过期检测与历史实收只读审计见[测试指南](docs/testing-e2e.md)。
 
-# 2. Python 全矩阵离线单元测试（22 项，覆盖跨 Agent 互控、自调、温和避让、错窗/禁切窗硬闸门、Barrier 汇聚与异常收口、MCP/ACP、一键接入与自动清理）
-python3 -B -W default -m unittest discover -s tests -v
+```bash
+bash build.sh
+bash scripts/run_e2e.sh
+
+# 可选只读/离线显式入口（默认关闭）：
+bash scripts/run_e2e.sh --electron-offline /path/to/Electron.app --report electron-report.json
+bash scripts/run_e2e.sh --real-host-verify /path/to/evidence-bundle.json --report host-report.json
+synapse gui runtime-info                                   # 核对常驻守护加载的二进制哈希是否过期
+synapse setup --doctor                                     # 汇总常驻 MCP 进程指纹、版本混用与进行中任务防打断状态
+synapse audit-receipts --conversation conv-...             # 纯只读归因历史派单/单向实收（零补签、零重发、零写盘）
 ```
 
 ---

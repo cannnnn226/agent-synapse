@@ -12,6 +12,7 @@ touch "$DIST/.metadata_never_index"
 ARCH="$(uname -m)"
 SOURCES=(
   "$DIR/native/Sources/Inspector.swift"
+  "$DIR/native/Sources/SkyLightDriver.swift"
   "$DIR/native/Sources/AXTree.swift"
   "$DIR/native/Sources/DesktopActor.swift"
   "$DIR/native/Sources/GUIServer.swift"

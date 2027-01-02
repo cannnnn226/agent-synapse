@@ -1245,6 +1245,31 @@ struct DispatchTaskSummary {
         return (nil, true)
     }
 
+    static func agentDisplayName(_ agentId: String) -> String {
+        switch agentId.lowercased() {
+        case "agy": return "Antigravity"
+        case "codex": return "Codex"
+        case "zcode": return "ZCode"
+        case "claude": return "Claude Code"
+        case "opencode": return "OpenCode"
+        case "gemini": return "Gemini CLI"
+        case "cursor": return "Cursor"
+        case "windsurf": return "Windsurf"
+        case "cli": return L10n.t("本机终端 CLI", "Local Terminal CLI")
+        case "mcp": return L10n.t("MCP 协议调用", "MCP Protocol")
+        default: return agentId
+        }
+    }
+
+    static func resolveParticipantDisplayTitle(agent: String, sessionId: String) -> String {
+        let meta = lookupSessionMeta(agent: agent, sessionId: sessionId)
+        if let t = meta.title, !t.isEmpty { return t }
+        let name = agentDisplayName(agent)
+        if sessionId.isEmpty { return name }
+        let shortId = String(sessionId.prefix(sessionId.hasPrefix("sess_") ? 9 : 8))
+        return "\(name) (\(shortId))"
+    }
+
     static func loadRecent(limit: Int = 20) -> [DispatchTaskSummary] {
         let dir = SynapseConfigStore.dispatchesURL.path
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
