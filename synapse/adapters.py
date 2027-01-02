@@ -1,4 +1,4 @@
-"""可插拔 Agent 适配器注册表：支持四家原生只读监听（6 态感知）与温和可见回传唤醒。"""
+"""可插拔 Agent 适配器注册表：支持原生只读监听（6 态感知）与温和可见回传唤醒。"""
 from __future__ import annotations
 
 import json
@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import bound_session as bound_session_mod, config as cfg_mod, receipt as receipt_mod, terminal_bg
+from . import opencode_watch
 from .protocol import Observation, digest
 
 _DELIVERY_HOOKS_TLS = threading.local()
@@ -146,6 +147,16 @@ def _run(cmd: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[s
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
 
 
+def find_wake_cli(agent: str) -> Optional[str]:
+    """原会话唤醒使用当前进程 PATH，与协议执行扩充后的搜索目录分开。"""
+    if agent not in cfg_mod.CLI_CAPABLE_AGENTS:
+        return None
+    path = shutil.which(agent)
+    if agent == "agy" and not path:
+        path = shutil.which(str(Path.home() / ".local/bin/agy"))
+    return path
+
+
 def find_gui_bin() -> Optional[str]:
     """定位原生 Swift 桌面引擎 synapse-gui。"""
     custom = os.environ.get("SYNAPSE_GUI_BIN")
@@ -167,6 +178,9 @@ def find_gui_bin() -> Optional[str]:
 class TargetAdapter:
     name: str = ""
     description: str = ""
+    # 新监听器须独立声明实收依据。仅实现 observe 不能证明发往原会话的消息已到达。
+    receipt_backend: Optional[str] = None
+    requires_binding = False
 
     def baseline(self, session: str) -> dict[str, Any]:
         raise NotImplementedError
@@ -188,6 +202,7 @@ class TargetAdapter:
 
 class ZCodeTargetAdapter(TargetAdapter):
     name = "zcode"
+    receipt_backend = "zcode_sqlite"
     description = "ZCode 桌面 App（只读 SQLite WAL 监听，6 态感知）"
 
     @staticmethod
@@ -1638,6 +1653,7 @@ def recheck_agy_error_settlement(
 
 class AGYTargetAdapter(TargetAdapter):
     name = "agy"
+    receipt_backend = "agy_transcript"
     description = "Antigravity 桌面 App / CLI（只读 transcript_full.jsonl 监听）"
 
     _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*([^\s\"'<>]+)")
@@ -1814,6 +1830,7 @@ class AGYTargetAdapter(TargetAdapter):
 
 class CodexTargetAdapter(TargetAdapter):
     name = "codex"
+    receipt_backend = "codex_rollout"
     description = "Codex Desktop App / CLI（只读 state_5.sqlite + rollout.jsonl 监听）"
 
     @staticmethod
@@ -2004,6 +2021,7 @@ class CodexTargetAdapter(TargetAdapter):
 
 class ClaudeTargetAdapter(TargetAdapter):
     name = "claude"
+    receipt_backend = "claude_jsonl"
     description = "Claude Code CLI / 终端会话（只读 projects JSONL 监听）"
 
     @staticmethod
@@ -2158,6 +2176,24 @@ class ClaudeTargetAdapter(TargetAdapter):
         return [path.parent, path]
 
 
+class OpenCodeTargetAdapter(TargetAdapter):
+    name = "opencode"
+    description = "OpenCode 原会话（显式 HTTP 回环绑定，只读核验本轮终答）"
+    requires_binding = True
+    receipt_backend = "opencode_http"
+    baseline = staticmethod(opencode_watch.baseline)
+    bind = staticmethod(opencode_watch.bind)
+    observe = staticmethod(opencode_watch.observe)
+    storage_ready = staticmethod(opencode_watch.storage_ready)
+    request_id = staticmethod(opencode_watch.request_id)
+    pending_attempt = staticmethod(opencode_watch.pending_attempt)
+    delivery_record = staticmethod(opencode_watch.delivery_record)
+
+    def watch_paths(self, task: dict[str, Any]) -> list[Path]:
+        # 服务没有本地可观察文件。空列表使 await_terminal 使用有界定时等待。
+        return []
+
+
 # MARK: - 可插拔适配器注册中心
 
 class AdapterRegistry:
@@ -2175,14 +2211,37 @@ class AdapterRegistry:
             raise ValueError("unsupported_target_agent")
         return self._targets[name]
 
-    def describe(self) -> list[dict[str, Any]]:
-        user_cfg = cfg_mod.load_config()
+    def caller_agents(self) -> set[str]:
+        return self.names() | set(cfg_mod.BUILTIN_AGENT_WAKE_MODES)
+
+    def prepare_blocked_reason(self, name: str, policy: dict[str, Any], session: Optional[str] = None) -> str:
+        """清单中不假设会话存在。实际登记时才检查指定会话，之后还须由监听器核实基线。"""
+        if not policy["allowed"]:
+            return policy["blockedReason"]
+        if name not in self.names():
+            return "prepare_watch_unsupported"
+        if name in bound_session_mod.BOUND_PROTOCOLS or self.get(name).requires_binding:
+            if policy["effectiveMode"] == "cli":
+                return "cli_session_binding_unsupported"
+            if policy["effectiveMode"] == "notify":
+                return "notify_only"
+            if session is not None:
+                binding = bound_session_mod.get_binding(name, session, include_revoked=True)
+                if not binding:
+                    return "binding_not_found"
+                if binding.get("revokedAt"):
+                    return "binding_revoked"
+        return ""
+
+    def describe(self, cfg: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+        user_cfg = cfg if cfg is not None else cfg_mod.load_config()
         out: list[dict[str, Any]] = []
         for name in sorted(self._targets):
             a = self._targets[name]
             out.append({
                 "agent": name,
                 "description": a.description,
+                "requiresBinding": a.requires_binding,
                 "configuredWakeMode": user_cfg["agentWakeModes"].get(name, "auto"),
                 "defaultWakeMode": resolve_wake_mode(name, "auto", None, cfg=user_cfg),
                 "supportsCliWake": name in cfg_mod.CLI_CAPABLE_AGENTS,
@@ -2196,6 +2255,7 @@ REGISTRY.register(ZCodeTargetAdapter())
 REGISTRY.register(AGYTargetAdapter())
 REGISTRY.register(CodexTargetAdapter())
 REGISTRY.register(ClaudeTargetAdapter())
+REGISTRY.register(OpenCodeTargetAdapter())
 
 
 # MARK: - 温和可见回传唤醒器（键鼠空闲避让 + 草稿防覆盖）
@@ -3119,13 +3179,41 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                     pass
         return None
 
-    # 可信绑定的原 Agent 会话纯后台通道（独立于 Ghostty / Wave / Warp 等外层终端）
-    if mode != "notify" and bound_session_mod.get_binding(caller_agent, caller_session, include_revoked=True) is not None:
+    # 协议执行能力与原会话投递分开。OpenCode 的 CLI 只执行新任务，不能借用登记的 HTTP 绑定。
+    if (mode == "acp" and caller_agent != "opencode") or (mode == "cli" and caller_agent == "opencode"):
+        reason = f"{mode}_session_binding_unsupported"
+        return {
+            "status": "not_queued",
+            "wakeChannel": "acp" if mode == "acp" else "opencode_cli",
+            "issue": reason,
+            "deliveryState": "rejected",
+            "receiptVerified": False,
+            "receiptDetail": reason,
+            "autoResendAllowed": False,
+            "submitObserved": False,
+            "routePolicy": policy,
+        }
+    if mode == "acp" or (
+        mode != "notify" and bound_session_mod.get_binding(caller_agent, caller_session, include_revoked=True) is not None
+    ):
         aborted_b = _check_can_continue_before_action("bound_original_session")
         if aborted_b is not None:
             return aborted_b
-        res_bound = bound_session_mod.deliver_to_bound_session(task, message)
+        if "_boundBaseline" in task:
+            # 预检 GET 期间可能撤销、取消或超时。在会话锁内、POST 前再核对一次。
+            res_bound = bound_session_mod.deliver_to_bound_session(
+                task, message,
+                can_post=lambda: _check_can_continue_before_action("bound_original_session") is None,
+            )
+        else:
+            res_bound = bound_session_mod.deliver_to_bound_session(task, message)
         res_bound["routePolicy"] = policy
+        if mode == "acp" and res_bound["status"] in {"not_queued", "deferred_window_mismatch"}:
+            res_bound["issue"] = res_bound["receiptDetail"]
+            if res_bound["deliveryState"] in {"rejected", "binding_revoked", "unavailable"}:
+                res_bound["submitObserved"] = False
+            if res_bound["issue"] == "binding_not_found":
+                res_bound["guidance"] = "synapse bind-session --help"
         return res_bound
     if caller_agent == "opencode" and mode in ("auto", "app", "desktop", "tui"):
         return {
@@ -3497,7 +3585,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
         )
 
     if mode == "codex_queue":
-        exe = shutil.which("codex")
+        exe = find_wake_cli("codex")
         if not exe:
             return _finalize(
                 {"status": "not_queued", "wakeChannel": "codex_queue", "issue": "missing_codex"},
@@ -3547,8 +3635,8 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
 
     if mode == "cli":
         if caller_agent == "agy":
-            exe = shutil.which("agy") or str(Path.home() / ".local/bin/agy")
-            if not Path(exe).is_file():
+            exe = find_wake_cli("agy")
+            if not exe:
                 return _finalize(
                     {"status": "not_queued", "wakeChannel": "agy_cli", "issue": "missing_agy"},
                     delivery_state="deferred",
@@ -3580,7 +3668,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                 auto_resend=False,
             )
         if caller_agent == "claude":
-            exe = shutil.which("claude")
+            exe = find_wake_cli("claude")
             if not exe:
                 return _finalize(
                     {"status": "not_queued", "wakeChannel": "claude_cli", "issue": "missing_claude"},
@@ -3613,7 +3701,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                 auto_resend=False,
             )
         if caller_agent == "gemini":
-            # Gemini CLI 仅支持按项目序号或 latest 恢复，缺乏可校验的跨会话唯一 ID 绑定，绝不允许用 `gemini -p` 新开会话冒充原会话回传
+            # Gemini CLI 可按 UUID 恢复历史，但无法据此确认运行中的原会话收件。
             return _finalize(
                 {
                     "status": "not_queued",

@@ -865,7 +865,7 @@ def load_task(key: str, caller_check: Optional[tuple[str, str]] = None) -> dict[
 def public_view(task: dict[str, Any]) -> dict[str, Any]:
     view = {k: v for k, v in task.items() if k not in {"marker", "sha256", "readbackFailure"}}
     view.update(adapters.readback_failure_fields(task))
-    if _is_non_retryable_cold_start_record(view):
+    if view.get("wakeChannel") == "acp" or _is_non_retryable_cold_start_record(view):
         view["autoResendAllowed"] = False
     return view
 
@@ -1006,7 +1006,7 @@ def _load_notice_templates() -> dict[str, str]:
 
 
 def _all_known_agents() -> set[str]:
-    return adapters.REGISTRY.names() | set(cfg_mod.BUILTIN_AGENT_WAKE_MODES.keys())
+    return adapters.REGISTRY.caller_agents()
 
 
 def prepare(
@@ -1037,7 +1037,6 @@ def prepare(
 ) -> dict[str, Any]:
     norm_return_via = _parse_return_via(return_via, allow_inline=True, default_when_unset="auto")
     return_via_explicit = (return_via is not _UNSET)
-    allowed_targets = adapters.REGISTRY.names()
     allowed_callers = _all_known_agents() | {"cli", "mcp"}
     if caller_spec and caller_spec != "auto":
         caller_agent, caller_session = protocol.parse_endpoint(caller_spec, allowed_callers)
@@ -1047,7 +1046,9 @@ def prepare(
             raise ValueError("missing_caller_endpoint")
         caller_agent, caller_session = detected
 
-    target_agent, target_session = protocol.parse_endpoint(target_spec, allowed_targets)
+    # 先校验端点语法，再按接收端能力判定。已知发起方、独立协议服务也可能没有监听器。
+    user_cfg = cfg_mod.load_config()
+    target_agent, target_session = protocol.parse_endpoint(target_spec, allowed_callers | set(user_cfg.get("acpCommands", {})))
 
     if wake_mode not in WAKE_MODES:
         raise ValueError("invalid_wake_mode")
@@ -1065,10 +1066,10 @@ def prepare(
     if not clean_body or "[synapse:" in clean_body:
         raise ValueError("invalid_prompt_body")
 
-    user_cfg = cfg_mod.load_config()
     target_policy = cfg_mod.evaluate_route_policy(target_agent, requested_mode="auto", entry_kind="prepare", cfg=user_cfg)
-    if not target_policy["allowed"]:
-        raise ValueError(target_policy["blockedReason"])
+    blocked = adapters.REGISTRY.prepare_blocked_reason(target_agent, target_policy, target_session)
+    if blocked:
+        raise ValueError(blocked)
     caller_policy = cfg_mod.evaluate_route_policy(
         caller_agent,
         requested_mode=wake_mode,
@@ -1354,7 +1355,8 @@ def _deliver_wake(task: dict[str, Any], custom_message: Optional[str] = None) ->
                 task["issue"] = delivery_issue
         final_status = next_status
     d_state = receipt.get("deliveryState")
-    if d_state in ("deferred", "rejected") and not receipt.get("receiptBaseline"):
+    acp_pre_send = task.get("resolvedWakeMode") == "acp" and d_state in {"binding_revoked", "unavailable"}
+    if (d_state in ("deferred", "rejected") or acp_pre_send) and not receipt.get("receiptBaseline"):
         task.pop("sendAttemptedAt", None)
         task.pop("receiptBaseline", None)
         task["deliveryPhase"] = "deferred_pre_send"
@@ -1680,10 +1682,15 @@ def confirm(key: str, caller_spec: Optional[str] = None, no_launch: bool = False
             if not t_pol["allowed"]:
                 raise ValueError(t_pol["blockedReason"])
             # 无论是否存在 config.json，外部同文/同标记消息绝不归 Synapse 管理：
-            # confirm 前必须存在由 Synapse 实际投递并记录的提交证明（dispatchDelivery.submitObserved == True）。
+            # OpenCode 回包丢失只允许凭本次 POST 记录进入只读复核，adapter.bind 仍须验账和验原会话。
             dd = task.get("dispatchDelivery")
-            if not (isinstance(dd, dict) and dd.get("submitObserved") is True):
+            bound_pending = (
+                task["targetAgent"] == "opencode" and adapters.OpenCodeTargetAdapter.pending_attempt(dd)
+            )
+            if not (isinstance(dd, dict) and dd.get("submitObserved") is True) and not bound_pending:
                 raise ValueError("unsent_prepared_task_not_dispatched_by_synapse")
+            if task.get("targetAgent") == "opencode" and task.get("cancelRequestedAt") is not None:
+                raise ValueError("task_cancelled")
             adapter = adapters.REGISTRY.get(task["targetAgent"])
             task["binding"] = adapter.bind(task)
             if task.get("conversationId") and task.get("dispatchMessageId"):
@@ -2434,13 +2441,13 @@ def _match_prepared_task_for_send(
     tdir = dispatches_root() / candidate_tid
     tpath = tdir / "task.json"
     if not tpath.is_file():
-        if explicit_task_id is not None:
+        if explicit_task_id is not None or target_agent == "opencode":
             raise ValueError("invalid_task")
         return None
     try:
         trec = load_task(candidate_tid)
     except Exception:
-        if explicit_task_id is not None:
+        if explicit_task_id is not None or target_agent == "opencode":
             raise
         return None
     if (
@@ -2451,8 +2458,10 @@ def _match_prepared_task_for_send(
         if caller_check is not None:
             if (trec.get("callerAgent"), trec.get("callerSession")) != caller_check:
                 raise PermissionError("wrong_owner")
+        if target_agent == "opencode" and caller_check is None:
+            raise ValueError("missing_caller_endpoint")
         return candidate_tid
-    if explicit_task_id is not None:
+    if explicit_task_id is not None or "opencode" in (target_agent, trec.get("targetAgent")):
         if caller_check is not None and (trec.get("callerAgent"), trec.get("callerSession")) != caller_check:
             raise PermissionError("wrong_owner")
         raise ValueError("task_dispatch_mismatch")
@@ -4081,7 +4090,15 @@ def send_message(
     )
     resolved_mode = target_policy["effectiveMode"]
     eff_target_app = target_policy["effectiveApp"]
+    if target_agent == "opencode" and resolved_mode == "acp" and target_policy["requestedApp"]:
+        # ACP 没有要启动的 App，但显式宿主仍是绑定的定位约束。
+        eff_target_app = target_policy["requestedApp"]
     send_id = f"send-{uuid.uuid4().hex[:12]}"
+    bound_dispatch = matched_prepared_tid is not None and target_agent == "opencode"
+    if bound_dispatch:
+        if resolved_mode == "notify":
+            raise ValueError("notify_only")
+        send_id = adapters.OpenCodeTargetAdapter.request_id(load_task(matched_prepared_tid))
 
     # 3. 若归属对话，先原子建对话并在对话文件锁下完成占位或幂等去重（防止并发双发、waiting_target 重入与重试遗留旧 taskId）
     if resolved_conv_id is None and (new_conversation or (topic and topic.strip())):
@@ -4309,6 +4326,12 @@ def send_message(
     if launch_args:
         desc["launchArgs"] = list(launch_args)
 
+    def _already_sent(record: Any) -> bool:
+        return isinstance(record, dict) and (
+            record.get("submitObserved") is True
+            or (bound_dispatch and adapters.OpenCodeTargetAdapter.pending_attempt(record))
+        )
+
     # 若关联 prepared 派单：在 deliver_wait_lock 下校验防重入/防取消后投递/防并发双发
     wait_entered_id: Optional[str] = None
     wait_response_payload: Optional[dict[str, Any]] = None
@@ -4381,7 +4404,7 @@ def send_message(
                         "autoResendAllowed": True,
                     }
                 dd_cur = cur_prep.get("dispatchDelivery")
-                if isinstance(dd_cur, dict) and dd_cur.get("submitObserved") is True:
+                if _already_sent(dd_cur):
                     return {
                         "to": f"{target_agent}:{target_session}",
                         "from": f"{actual_caller_agent}:{actual_caller_session}",
@@ -4393,7 +4416,7 @@ def send_message(
                         "deliveryState": dd_cur.get("deliveryState") or "delivered_verified",
                         "receiptVerified": bool(dd_cur.get("receiptVerified", False)),
                         "receiptAnchor": dd_cur.get("receiptAnchor"),
-                        "submitObserved": True,
+                        "submitObserved": dd_cur.get("submitObserved") is True,
                         "autoResendAllowed": False,
                     }
                 raise RuntimeError("dispatch_lock_busy")
@@ -4500,7 +4523,7 @@ def send_message(
                     }
                 else:
                     dd_cur = cur_prep.get("dispatchDelivery")
-                    if isinstance(dd_cur, dict) and dd_cur.get("submitObserved") is True:
+                    if _already_sent(dd_cur):
                         return {
                             "to": f"{target_agent}:{target_session}",
                             "from": f"{actual_caller_agent}:{actual_caller_session}",
@@ -4512,9 +4535,14 @@ def send_message(
                             "deliveryState": dd_cur.get("deliveryState") or "delivered_verified",
                             "receiptVerified": bool(dd_cur.get("receiptVerified", False)),
                             "receiptAnchor": dd_cur.get("receiptAnchor"),
-                            "submitObserved": True,
+                            "submitObserved": dd_cur.get("submitObserved") is True,
                             "autoResendAllowed": False,
                         }
+
+                if bound_dispatch:
+                    if cur_prep.get("status") != "prepared" or not isinstance(cur_prep.get("baseline"), dict):
+                        raise ValueError("bound_dispatch_unverified")
+                    desc["_boundBaseline"] = cur_prep["baseline"]
 
             if wait_response_payload is None:
                 if not target_policy["allowed"]:
@@ -4761,7 +4789,15 @@ def send_message(
                                     "autoResendAllowed": False,
                                 }
                             else:
-                                if trec_post.get("status") == "prepared" and (
+                                bound_record = (
+                                    adapters.OpenCodeTargetAdapter.delivery_record(
+                                        receipt, send_id, protocol.digest(clean_text)
+                                    ) if bound_dispatch else {}
+                                )
+                                if bound_record and trec_post.get("status") == "prepared":
+                                    trec_post["dispatchDelivery"] = dict(bound_record, at=int(time.time()))
+                                    save_task(trec_post, "prepared")
+                                elif trec_post.get("status") == "prepared" and (
                                     receipt.get("deliveryState") in {"submitted_unconfirmed", "unsubmitted_residue"}
                                     or (receipt.get("receiptBaseline") and not receipt.get("receiptVerified"))
                                 ):
@@ -5291,7 +5327,8 @@ def send_message(
 
     _record_send_message(desc, clean_text, receipt, allowed, caller_spec=f"{actual_caller_agent}:{actual_caller_session}", title=title)
     _save_one_way_receipt(desc, clean_text, receipt)
-    _maybe_record_prepared_dispatch_delivery(target_agent, target_session, clean_text, send_id, receipt)
+    if not bound_dispatch:
+        _maybe_record_prepared_dispatch_delivery(target_agent, target_session, clean_text, send_id, receipt)
     if resolved_conv_id and msg_entry is not None:
         conv_mod.update_message_receipt(
             resolved_conv_id,
@@ -5837,7 +5874,8 @@ def _legacy_task_allows_resend(task: dict[str, Any]) -> bool:
     仅当明确属于发送前可重试安全退避或已知发送前失败（如 focus_failed / missing_codex / 无夺焦冷启输入框暂未就绪）时才允许重新发送。"""
     if task.get("autoResendAllowed") is False or task.get("receiptBaseline") or task.get("receiptVerified"):
         return False
-    if _is_non_retryable_cold_start_record(task):
+    # 旧版把未绑定的 ACP 写成可重试的 unknown_wake_mode。补登记不能给旧请求补发授权。
+    if task.get("wakeChannel") == "acp" or _is_non_retryable_cold_start_record(task):
         return False
     if task.get("deliveryState") not in (None, "deferred"):
         return False
@@ -5879,6 +5917,11 @@ def _legacy_task_allows_resend(task: dict[str, Any]) -> bool:
 def _recheck_wake(task: dict[str, Any], message: Optional[str]) -> dict[str, Any]:
     """已尝试发送的任务只复核水位，任何不确定结果均不可再写；确凿写前未发任务绝不认领外部同文消息。"""
     status = task["status"]
+    if ((task.get("resolvedWakeMode") == "acp" or task.get("wakeChannel") == "opencode_cli")
+            and task.get("autoResendAllowed") is False
+            and task.get("deliveryState") in {"rejected", "binding_revoked", "conflict", "unavailable"}):
+        # 复核不能把已知的绑定拒绝改写为提交状态不明。
+        return public_view(task)
     if _is_confirmed_pre_send_deferred(task):
         # 确凿未写入：清除历史遗留的脏水位，绝不认领原会话中外部出现的同文消息
         task.pop("receiptBaseline", None)
@@ -6084,6 +6127,9 @@ def _settle_map_from_env() -> dict[str, float]:
 
 def _watch_paths_settled_quiet(adapter: adapters.TargetAdapter, task: dict[str, Any], settle_sec: float) -> bool:
     """判断目标会话存储文件最后修改时间是否已静默超过 settle_sec，用于零等待/恢复路径只读确认离线终态。"""
+    # HTTP 无文件时间戳，只有完整的本轮终止事件才能产生终态。实际领取时仍要复核。
+    if isinstance(adapter, adapters.OpenCodeTargetAdapter):
+        return True
     mtimes: list[float] = []
     for p in adapter.watch_paths(task):
         try:

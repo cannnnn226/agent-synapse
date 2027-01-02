@@ -28,4 +28,4 @@
 
 ## 隔离回归
 
-可执行 `python3 -B -m unittest tests.test_r18_cold_window tests.test_r13_coldstart_receipt tests.test_r15_wrong_session_wait`。新增用例复用 R15 隔离桌面和会话存储，覆盖原请求取回终答、写前取消、超时、重复调用、路由变化、重启恢复、进程在预检后退出及回执异常。该验证不涉及真实桌面，无法据此宣称反重力支持无激活冷启动。
+可执行 `python3 -B -m unittest tests.test_r18_cold_window tests.test_r13_coldstart_receipt tests.test_r15_wrong_session_wait tests.test_r16live_deadline_cancel_bridge`。新增用例复用 R15 隔离桌面和会话存储，覆盖原请求取回终答、写前取消、超时、重复调用、路由变化、重启恢复、进程在预检后退出及回执异常。该验证不涉及真实桌面，无法据此宣称反重力支持无激活冷启动。

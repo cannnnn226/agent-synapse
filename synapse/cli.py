@@ -9,10 +9,13 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__, acp_client, adapters, bound_session, bus, config as cfg_mod, conversations as conv_mod, integrate, mcp_server, protocol, receipt_audit, runtime_info
+from . import __version__, acp_client, adapters, bound_session, bus, capabilities, config as cfg_mod, conversations as conv_mod, integrate, mcp_server, protocol, receipt_audit, runtime_info
+
+_CONFIG_TARGETS = (*cfg_mod.BUILTIN_AGENT_WAKE_MODES, "all", "custom")
 
 
 def _pass_to_gui(gui_args: list[str]) -> int:
@@ -142,7 +145,7 @@ def main(argv: list[str] | None = None) -> Any:
 
     p_prep = sub.add_parser("prepare", help="登记一条跨 Agent（含自调）派单任务")
     p_prep.add_argument("--from", dest="caller", default="auto", help="发起方 <agent>:<session> 或 auto")
-    p_prep.add_argument("--to", dest="target", required=True, help="目标方 <agent>:<session>")
+    p_prep.add_argument("--to", dest="target", required=True, help="目标方 <agent>:<session>，见 synapse agents 的 supportsPrepareWatch 和 requiresBinding")
     p_prep.add_argument("--wake-mode", default="auto", choices=bus.WAKE_MODES, help="回传唤醒方式：auto(读配置)/app/cli/notify")
     p_prep.add_argument("--caller-app", default=None, help="发起方可见窗口 App 名（如 Antigravity/ZCode/Terminal）")
     p_prep.add_argument("--caller-window", default=None, help="发起方窗口标题子串")
@@ -198,47 +201,67 @@ def main(argv: list[str] | None = None) -> Any:
     p_list = sub.add_parser("list", help="列出近期任务")
     p_list.add_argument("--limit", type=int, default=20)
 
-    sub.add_parser("agents", help="列出已注册的全部 Agent 适配器与当前生效唤醒方式")
+    sub.add_parser("agents", help="区分发起、监听、原会话实收、新任务执行及终端后台能力")
 
     p_cfg = sub.add_parser("config", help="查看或自定义各 Agent 的本机交互/回传方式（app/cli/acp/notify）与目标窗口 App")
     cfg_sub = p_cfg.add_subparsers(dest="cfg_action", required=True)
     cfg_sub.add_parser("show", help="查看当前配置")
     p_set = cfg_sub.add_parser("set", help="一站式配置单个或全部 Agent 的本机使用方式（无界面首选）")
-    p_set.add_argument("--agent", required=True, help="agy | codex | zcode | claude | all")
+    p_set.add_argument("--agent", required=True, help=" | ".join(_CONFIG_TARGETS))
     p_set.add_argument("--mode", default=None, choices=cfg_mod.CANONICAL_MODES, help="app | tui | cli | acp | notify | auto")
     p_set.add_argument("--app", default=None, help="可选：绑定专属桌面 App 名称（如 Antigravity / ZCode / ChatGPT / Claude）")
     p_set.add_argument("--terminal", default=None, help="可选：绑定终端 TUI 宿主名称（如 Terminal / Wave / iTerm）")
     p_set.add_argument("--acp-cmd", nargs="+", default=None, help="可选：绑定 ACP Server 命令")
     p_set_wake = cfg_sub.add_parser("set-wake", help="设置单个或全部 Agent 的默认唤醒方式")
-    p_set_wake.add_argument("--agent", required=True, help="agy | codex | zcode | claude | all")
+    p_set_wake.add_argument("--agent", required=True, help=" | ".join(_CONFIG_TARGETS))
     p_set_wake.add_argument("--mode", required=True, choices=bus.WAKE_MODES + ("acp",), help="app | tui | cli | acp | notify | auto")
     p_set_app = cfg_sub.add_parser("set-app", help="设置 Agent 对应的专属桌面 App 名称")
     p_set_app.add_argument("--agent", required=True, help="agy | codex | zcode | claude")
     p_set_app.add_argument("--app", required=True, help="如 Antigravity / ZCode / ChatGPT / Claude")
     p_set_term = cfg_sub.add_parser("set-terminal", help="设置 Agent 在终端 TUI 模式下绑定的终端窗口 App")
-    p_set_term.add_argument("--agent", required=True, help="codex | claude")
-    p_set_term.add_argument("--terminal", required=True, help="如 Terminal / Wave / iTerm / Warp / Ghostty")
+    p_set_term.add_argument("--agent", required=True, help=" | ".join(sorted(cfg_mod.TUI_CAPABLE_AGENTS)))
+    p_set_term.add_argument("--terminal", required=True, help="后台窗格支持 WezTerm / iTerm2 / Terminal。限制见 synapse agents 的 terminalDrivers")
     p_set_lang = cfg_sub.add_parser("set-lang", help="设置控制台语言（zh | en | auto）")
     p_set_lang.add_argument("language", choices=cfg_mod.CANONICAL_LANGS, help="zh | en | auto")
     p_set_acp = cfg_sub.add_parser("set-acp", help="为指定 Agent 绑定 ACP Server 启动命令（免 App、免桌面权限）")
     p_set_acp.add_argument("--agent", required=True, help="Agent 名称（如 claude / codex / opencode / custom）")
     p_set_acp.add_argument("--cmd", nargs="+", required=True, help="ACP Server 命令及参数")
+    p_disable = cfg_sub.add_parser("disable", help="禁用指定 Agent 路由，并可选同时安全移除该宿主中由 Synapse 安装且未修改的 MCP")
+    p_disable.add_argument("--agent", required=True, choices=tuple(cfg_mod.BUILTIN_AGENT_WAKE_MODES.keys()), help="要禁用的 Agent 标识")
+    p_disable.add_argument("--remove-mcp", action="store_true", help="同时安全移除该宿主中由 Synapse 托管且未修改的 agent-synapse MCP")
+    p_disable.add_argument("--confirm-legacy", default=None, help="核对历史可信格式预览后显式传入的精确二次确认令牌（legacy-rm-*）")
+    p_enable = cfg_sub.add_parser("enable", help="重新启用指定 Agent 路由，并可选恢复接入该宿主 MCP")
+    p_enable.add_argument("--agent", required=True, choices=tuple(cfg_mod.BUILTIN_AGENT_WAKE_MODES.keys()), help="要启用的 Agent 标识")
+    p_enable.add_argument("--apply-mcp", action="store_true", help="同时向该宿主接入 agent-synapse MCP（保护用户已有自定义项）")
     cfg_sub.add_parser("reset", help="恢复内置默认配置")
 
     p_setup = sub.add_parser("setup", help="无界面终端配置向导 / 体检（--doctor） / 输出 MCP 配置片段（--mcp-snippet）")
     p_setup.add_argument("--doctor", action="store_true", help="非交互体检：输出各 Agent 通道、零权限能力与桌面权限状态")
     p_setup.add_argument("--mcp-snippet", action="store_true", help="输出可直接粘贴进任意宿主 mcp_config.json 的配置片段")
 
-    p_int = sub.add_parser("integrate", help="一键自动接入本机已装 Agent 宿主（非破坏性写入 MCP + 独立 Skill，免外部桥接）")
-    p_int.add_argument("int_action", nargs="?", default="status", choices=("status", "apply", "remove"), help="status(查看) | apply(一键接入) | remove(一键移除)")
+    p_int = sub.add_parser("integrate", help="一键自动接入或移除本机已装 Agent 宿主的 MCP 配置（仅 MCP，支持归属校验与注释保留）")
+    p_int.add_argument(
+        "int_action",
+        nargs="?",
+        default="status",
+        choices=("status", "apply", "remove", "restore", "preview-legacy", "preview-remove"),
+        help="status(查看) | apply(一键接入 MCP) | remove(安全移除 MCP) | restore(从备份恢复) | preview-legacy(预览历史 MCP 确认信息) | preview-remove(预览单宿主取消 MCP 桥接精确影响)",
+    )
     p_int.add_argument(
         "--host",
         default="all",
         choices=("all", "agy", "codex", "claude", "zcode", "opencode", "gemini", "cursor", "windsurf"),
-        help="目标宿主（默认全部已装宿主）",
+        help="目标宿主（默认全部已装且启用中的宿主）",
     )
-    p_int.add_argument("--mcp-only", action="store_true", help="仅写入 MCP 配置，不写 Skill")
-    p_int.add_argument("--force-skill", action="store_true", help="即使已有 agent-orchestrator 桥接也额外写入独立 agent-synapse Skill")
+    p_int.add_argument("--mcp-only", action="store_true", help="兼容参数：现已默认仅操作 MCP 配置，不触碰任何宿主 Skill")
+    p_int.add_argument("--force-skill", action="store_true", help="[已弃用] 独立 Skill 桥接已移除；传入将明确报错且不写任何文件")
+    p_int.add_argument("--skill-only", action="store_true", help="[已弃用] 独立 Skill 桥接已移除；传入将明确报错且不写任何文件")
+    p_int.add_argument("--with-skill", action="store_true", help="[已弃用] 独立 Skill 桥接已移除；传入将明确报错且不写任何文件")
+    p_int.add_argument("--include-skill", action="store_true", help="[已弃用] 独立 Skill 桥接已移除；传入将明确报错且不写任何文件")
+    p_int.add_argument("--force-mcp", action="store_true", help="apply 时强制覆盖同名自定义 MCP 配置")
+    p_int.add_argument("--force-uninstalled", action="store_true", help="单宿主 apply 时允许为未检测到安装目录的宿主预建标准 MCP 配置路径")
+    p_int.add_argument("--reenable", action="store_true", help="对单个已禁用宿主执行 apply 时显式确认重新启用并恢复接入")
+    p_int.add_argument("--confirm-legacy", default=None, help="单宿主移除历史可信 MCP 时传入经预览核对的精确二次确认令牌（legacy-rm-* / legacy-rm-bridge-*）")
 
     p_prune = sub.add_parser("prune", help="清理过期/超量历史派单与临时日志（自动保护运行中与待重试任务）")
     p_prune.add_argument("--days", type=int, default=None, help="保留天数（默认读 config.json 的 retentionDays=14）")
@@ -418,8 +441,7 @@ def main(argv: list[str] | None = None) -> Any:
         return bus.list_tasks(limit=args.limit)
     if args.action == "agents":
         return {
-            "adapters": adapters.REGISTRY.describe(),
-            "protocolRuntimes": acp_client.detect_protocol_runtimes(),
+            **capabilities.inventory(),
             "runtime": runtime_info.inspect_runtime_health(include_gui=True),
         }
     if args.action == "config":
@@ -437,15 +459,59 @@ def main(argv: list[str] | None = None) -> Any:
             return cfg_mod.set_language(args.language)
         if args.cfg_action == "set-acp":
             return cfg_mod.set_acp_command(args.agent, _normalize_cmd_tokens(args.cmd) or [])
+        if args.cfg_action == "disable":
+            if args.confirm_legacy is not None:
+                if not args.remove_mcp:
+                    raise ValueError("confirm_legacy_requires_remove_mcp")
+                if not integrate.LEGACY_CONFIRM_TOKEN_RE.fullmatch(args.confirm_legacy.strip()):
+                    raise ValueError("invalid_legacy_confirm_token")
+            cfg_out = cfg_mod.set_agent_disabled(args.agent, True)
+            out_d: dict[str, Any] = {"config": cfg_out, "agent": args.agent, "disabled": True, "mcpAction": "kept_routing_only"}
+            if args.remove_mcp:
+                rem_out = integrate.remove(
+                    host=args.agent,
+                    mcp_only=True,
+                    confirm_legacy_token=(args.confirm_legacy.strip() if args.confirm_legacy else None),
+                )
+                out_d["mcpAction"] = "remove_mcp_only"
+                out_d["integration"] = rem_out
+            return out_d
+        if args.cfg_action == "enable":
+            cfg_out = cfg_mod.set_agent_disabled(args.agent, False)
+            out_e: dict[str, Any] = {"config": cfg_out, "agent": args.agent, "disabled": False, "mcpAction": "routing_only"}
+            if args.apply_mcp:
+                app_out = integrate.apply(host=args.agent, mcp_only=True)
+                out_e["mcpAction"] = "apply_mcp_only"
+                out_e["integration"] = app_out
+            return out_e
         if args.cfg_action == "reset":
             return cfg_mod.reset_config()
     if args.action == "setup":
         return _handle_setup(doctor=args.doctor, mcp_snippet=args.mcp_snippet)
     if args.action == "integrate":
+        if args.force_skill or args.skill_only or args.with_skill or args.include_skill:
+            raise ValueError("deprecated_skill_option_unsupported")
         if args.int_action == "apply":
-            return integrate.apply(host=args.host, mcp_only=args.mcp_only, force_skill=args.force_skill)
+            return integrate.apply(
+                host=args.host,
+                mcp_only=args.mcp_only,
+                force_skill=False,
+                force_mcp=args.force_mcp,
+                reenable=args.reenable,
+                force_uninstalled=args.force_uninstalled,
+            )
         if args.int_action == "remove":
-            return integrate.remove(host=args.host)
+            return integrate.remove(
+                host=args.host,
+                mcp_only=args.mcp_only,
+                confirm_legacy_token=args.confirm_legacy,
+            )
+        if args.int_action == "preview-legacy":
+            return integrate.preview_legacy_mcp_removal(host=args.host)
+        if args.int_action == "preview-remove":
+            return integrate.preview_remove(host=args.host)
+        if args.int_action == "restore":
+            return integrate.restore_backup(host=args.host)
         return integrate.status(host=args.host)
     if args.action == "prune":
         return bus.prune_old_records(
@@ -456,7 +522,7 @@ def main(argv: list[str] | None = None) -> Any:
             archived_only=args.archived_only,
         )
     if args.action == "bind-session":
-        ag, sess = protocol.parse_endpoint(args.target, {"opencode"})
+        ag, sess = protocol.parse_endpoint(args.target, set(bound_session.BOUND_PROTOCOLS))
         return bound_session.bind_session(
             agent=ag,
             session=sess,
@@ -473,12 +539,12 @@ def main(argv: list[str] | None = None) -> Any:
             verify_live=not args.no_verify_live,
         )
     if args.action == "unbind-session":
-        ag, sess = protocol.parse_endpoint(args.target, {"opencode"})
+        ag, sess = protocol.parse_endpoint(args.target, set(bound_session.BOUND_PROTOCOLS))
         return bound_session.unbind_session(ag, sess)
     if args.action == "bound-sessions":
         return {"bindings": bound_session.list_bindings(include_revoked=args.include_revoked)}
     if args.action == "bound-recheck":
-        ag, sess = protocol.parse_endpoint(args.target, {"opencode"})
+        ag, sess = protocol.parse_endpoint(args.target, set(bound_session.BOUND_PROTOCOLS))
         body_text = args.text if args.text is not None else sys.stdin.read()
         return bound_session.recheck_bound_delivery(
             agent=ag,
@@ -547,7 +613,7 @@ def _handle_setup(doctor: bool = False, mcp_snippet: bool = False) -> Any:
         "recovery": bus.diagnose_recovery(),
         "runtime": runtime_info.inspect_runtime_health(include_gui=True),
         "headlessManagement": {
-            "cli": "synapse config set --agent <agy|codex|zcode|claude|all> --mode <cli|app|acp|notify> [--app <AppName>]",
+            "cli": f"synapse config set --agent <{'|'.join(_CONFIG_TARGETS)}> --mode <cli|app|tui|acp|notify> [--app <AppName>]",
             "mcp": "Call MCP tool `synapse_config` (action='set-wake' / 'set-app' / 'set-acp')",
             "interactive": "synapse setup",
         },
@@ -560,8 +626,12 @@ def _handle_setup(doctor: bool = False, mcp_snippet: bool = False) -> Any:
     for agent in cfg_mod.BUILTIN_AGENT_WAKE_MODES.keys():
         cur_mode = cfg["agentWakeModes"].get(agent, "app")
         cur_app = cfg["agentApps"].get(agent, "")
-        supports_cli = agent in cfg_mod.CLI_CAPABLE_AGENTS
-        choices = "app / tui / cli / acp / notify" if supports_cli else "app / notify"
+        modes = ["app"]
+        if agent in cfg_mod.TUI_CAPABLE_AGENTS:
+            modes.append("tui")
+        if agent in cfg_mod.CLI_CONFIGURABLE_AGENTS:
+            modes.append("cli")
+        choices = " / ".join([*modes, "acp", "notify"])
         raw = input(f"[{agent}] 当前={cur_mode} (App={cur_app}) | 输入新模式 ({choices})，回车保持不变: ").strip().lower()
         if raw:
             cfg = cfg_mod.set_agent_profile(agent, mode=raw)
@@ -582,6 +652,8 @@ if __name__ == "__main__":
     except Exception as error:
         reason = str(error) if isinstance(error, (ValueError, RuntimeError, PermissionError)) else ""
         err_code = reason if re.fullmatch("[a-z0-9_]+", reason) else type(error).__name__
+        if reason.startswith("route_policy_blocked:"):
+            err_code = mcp_server._safe_tool_error(error)
         err_payload: dict[str, Any] = {"error": err_code}
         if err_code == "deprecated_skill_option_unsupported":
             err_payload["deprecated"] = True

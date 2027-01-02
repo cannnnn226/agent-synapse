@@ -1,16 +1,100 @@
 import AppKit
+import CryptoKit
+import Darwin
 import Foundation
 import SQLite3
 
 // MARK: - 读写 ~/.agent-synapse/config.json（与 Python CLI 实时共享同一份配置）
 
 enum AgentIconResolver {
+    private static let lock = NSLock()
     private static var cache: [String: NSImage] = [:]
+
+    static func invalidateCache() {
+        lock.lock()
+        cache.removeAll()
+        lock.unlock()
+    }
+
+    /// 将 NSImage 同步栅格化为具体位图并校验可见像素，避免 macOS IconServices 异步占位图在首次离屏渲染时变空白
+    private static func materializeIcon(_ source: NSImage, pixelSize: Int = 64) -> NSImage? {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelSize,
+            pixelsHigh: pixelSize,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        let ptSize = CGFloat(pixelSize) / 2.0
+        rep.size = NSSize(width: ptSize, height: ptSize)
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            ctx.imageInterpolation = .high
+            source.draw(
+                in: NSRect(x: 0, y: 0, width: ptSize, height: ptSize),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        var visiblePixels = 0
+        for py in stride(from: 4, to: pixelSize - 4, by: 4) {
+            for px in stride(from: 4, to: pixelSize - 4, by: 4) {
+                if let c = rep.colorAt(x: px, y: py), c.alphaComponent > 0.15 {
+                    visiblePixels += 1
+                }
+            }
+        }
+        guard visiblePixels >= 4 else { return nil }
+        let out = NSImage(size: NSSize(width: ptSize, height: ptSize))
+        out.addRepresentation(rep)
+        return out
+    }
+
+    /// 直接读取 App 包内 Info.plist 指向的 .icns 资源，完全同步无 IconServices 首次冷启动空白问题
+    private static func loadBundleResourceIcon(appPath: String) -> NSImage? {
+        let fm = FileManager.default
+        let contentsDir = (appPath as NSString).appendingPathComponent("Contents")
+        let resDir = (contentsDir as NSString).appendingPathComponent("Resources")
+        let plistPath = (contentsDir as NSString).appendingPathComponent("Info.plist")
+        var iconNames: [String] = []
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            if let f = plist["CFBundleIconFile"] as? String, !f.isEmpty {
+                iconNames.append(f)
+            }
+            if let n = plist["CFBundleIconName"] as? String, !n.isEmpty {
+                iconNames.append(n)
+            }
+        }
+        for rawName in iconNames {
+            let fileName = rawName.hasSuffix(".icns") ? rawName : "\(rawName).icns"
+            let full = (resDir as NSString).appendingPathComponent(fileName)
+            if fm.fileExists(atPath: full),
+               let img = NSImage(contentsOfFile: full),
+               let concrete = materializeIcon(img) {
+                return concrete
+            }
+        }
+        return nil
+    }
 
     /// 优先解析本机已安装的真实 macOS 应用图标（Antigravity / ChatGPT / ZCode / Claude / Terminal 等）
     static func icon(for agentId: String, appName: String) -> NSImage? {
         let key = "\(agentId):\(appName)"
-        if let hit = cache[key] { return hit }
+        lock.lock()
+        if let hit = cache[key] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
 
         var candidates: [String] = []
         if !appName.isEmpty { candidates.append(appName) }
@@ -38,9 +122,27 @@ enum AgentIconResolver {
             for root in roots {
                 let path = (root as NSString).appendingPathComponent(bundleName)
                 if fm.fileExists(atPath: path) {
-                    let img = NSWorkspace.shared.icon(forFile: path)
-                    cache[key] = img
-                    return img
+                    if let bundled = loadBundleResourceIcon(appPath: path) {
+                        lock.lock()
+                        cache[key] = bundled
+                        lock.unlock()
+                        return bundled
+                    }
+                    let wsImg = NSWorkspace.shared.icon(forFile: path)
+                    if let concrete = materializeIcon(wsImg) {
+                        lock.lock()
+                        cache[key] = concrete
+                        lock.unlock()
+                        return concrete
+                    }
+                    // 若 IconServices 首次冷启动尚未解码，短暂泵送 RunLoop 再尝试一次栅格化
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.04))
+                    if let retry = materializeIcon(NSWorkspace.shared.icon(forFile: path)) {
+                        lock.lock()
+                        cache[key] = retry
+                        lock.unlock()
+                        return retry
+                    }
                 }
             }
         }
@@ -423,9 +525,35 @@ enum SynapseConfigStore {
         return order.filter { present.contains($0) }
     }
 
+    static let validTaskGroupModes: [String] = ["target", "caller", "conversation"]
+
+    /// 归一化分组模式：仅允许 target / caller / conversation；
+    /// 旧配置 status / flat 或非法值回落为 target，绝不写盘！
+    static func normalizeTaskGroupBy(_ raw: String?) -> String {
+        guard let norm = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              validTaskGroupModes.contains(norm) else {
+            return "target"
+        }
+        return norm
+    }
+
+    static func optionalInt(_ raw: Any?) -> Int? {
+        if raw == nil || raw is NSNull || raw is Bool { return nil }
+        if let v = raw as? Int { return v }
+        if let n = raw as? NSNumber { return n.intValue }
+        return nil
+    }
+
     static var homeDirURL: URL {
         let base: String
-        if let custom = ProcessInfo.processInfo.environment["SYNAPSE_HOME"], !custom.isEmpty {
+        if let raw = getenv("SYNAPSE_HOME") {
+            let s = String(cString: raw)
+            if !s.isEmpty {
+                base = s
+            } else {
+                base = (NSHomeDirectory() as NSString).appendingPathComponent(".agent-synapse")
+            }
+        } else if let custom = ProcessInfo.processInfo.environment["SYNAPSE_HOME"], !custom.isEmpty {
             base = custom
         } else {
             base = (NSHomeDirectory() as NSString).appendingPathComponent(".agent-synapse")
@@ -441,6 +569,10 @@ enum SynapseConfigStore {
         homeDirURL.appendingPathComponent("dispatches")
     }
 
+    static var conversationsURL: URL {
+        homeDirURL.appendingPathComponent("conversations")
+    }
+
     static func load() -> [String: Any] {
         var modes: [String: String] = [:]
         var apps: [String: String] = [:]
@@ -452,22 +584,28 @@ enum SynapseConfigStore {
                 terminals[a.id] = "Terminal"
             }
         }
-        var cfg: [String: Any] = [
-            "language": "auto",
-            "defaultWakeMode": "auto",
-            "agentWakeModes": modes,
-            "agentApps": apps,
-            "agentTerminals": terminals,
-            "acpCommands": [String: [String]](),
-            "disabledAgents": [String](),
-            "minIdleSeconds": 2.0,
-            "idleTimeoutSeconds": 12.0,
-        ]
+        var cfg: [String: Any] = [:]
+        var rawObj: [String: Any]? = nil
         if let data = try? Data(contentsOf: configURL),
            let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let gb = raw["taskGroupBy"] as? String, ["target", "caller", "status", "flat"].contains(gb) {
-                cfg["taskGroupBy"] = gb
+            rawObj = raw
+            // 保留原始 config.json 中所有未识别顶层字段，读时绝不写盘
+            for (k, v) in raw {
+                cfg[k] = v
             }
+        }
+        cfg["taskGroupBy"] = normalizeTaskGroupBy(rawObj?["taskGroupBy"] as? String)
+        cfg["language"] = "auto"
+        cfg["defaultWakeMode"] = "auto"
+        cfg["agentWakeModes"] = modes
+        cfg["agentApps"] = apps
+        cfg["agentTerminals"] = terminals
+        cfg["acpCommands"] = [String: [String]]()
+        cfg["disabledAgents"] = [String]()
+        cfg["minIdleSeconds"] = 2.0
+        cfg["idleTimeoutSeconds"] = 12.0
+
+        if let raw = rawObj {
             if let lang = raw["language"] as? String {
                 let norm = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if ["auto", "zh", "en"].contains(norm) {
@@ -511,11 +649,17 @@ enum SynapseConfigStore {
             if let rawDisabled = raw["disabledAgents"] as? [String] {
                 cfg["disabledAgents"] = Array(Set(rawDisabled.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })).sorted()
             }
-            if let v = raw["minIdleSeconds"] as? Double, v >= 0 {
+            if !(raw["minIdleSeconds"] is Bool), let v = raw["minIdleSeconds"] as? Double, v >= 0 {
                 cfg["minIdleSeconds"] = v
             }
-            if let v = raw["idleTimeoutSeconds"] as? Double, v >= 0 {
+            if !(raw["idleTimeoutSeconds"] is Bool), let v = raw["idleTimeoutSeconds"] as? Double, v >= 0 {
                 cfg["idleTimeoutSeconds"] = v
+            }
+            if let v = optionalInt(raw["retentionDays"]), v >= 1 {
+                cfg["retentionDays"] = v
+            }
+            if let v = optionalInt(raw["maxDispatches"]), v >= 10 {
+                cfg["maxDispatches"] = v
             }
         }
         return cfg
@@ -648,16 +792,24 @@ enum SynapseConfigStore {
         return apps[agentId] ?? agents.first(where: { $0.id == agentId })?.defaultApp ?? ""
     }
 
+    /// 读取当前分组模式：读时无副作用（绝不修改 config.json），旧值 status/flat 返回 "target"。
     static func taskGroupBy() -> String {
-        (load()["taskGroupBy"] as? String) ?? "target"
+        normalizeTaskGroupBy(load()["taskGroupBy"] as? String)
     }
 
+    /// 仅接受 target / caller / conversation；写回 config.json 时必须保留原始文件中未识别的顶层键（如 unrelated）。
     static func setTaskGroupBy(_ mode: String) {
-        let allowed = ["target", "caller", "status", "flat"]
-        guard allowed.contains(mode) else { return }
-        var cfg = load()
-        cfg["taskGroupBy"] = mode
-        save(cfg)
+        let norm = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard validTaskGroupModes.contains(norm) else { return }
+        var payload: [String: Any]
+        if let data = try? Data(contentsOf: configURL),
+           let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            payload = raw
+        } else {
+            payload = [:]
+        }
+        payload["taskGroupBy"] = norm
+        save(payload)
     }
 
     static func minIdleSeconds() -> Double {
@@ -781,6 +933,7 @@ enum SynapseConfigStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: configURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
         }
     }
 
@@ -793,9 +946,82 @@ enum SynapseConfigStore {
     }
 
     private static let protectedPruneStatuses: Set<String> = [
-        "prepared", "starting", "watching", "working", "sending",
+        "prepared", "waiting_target", "starting", "watching", "working", "sending",
         "barrier_waiting", "deferred_busy", "deferred_draft", "deferred_window_mismatch",
+        "deferred_no_flash", "unsubmitted_residue", "write_unverified", "residue_readonly",
+        "submitted_unconfirmed", "not_queued", "watch_failed", "launch_failed",
     ]
+
+    /// 读取当前进程实时环境变量（兼容 setenv/unsetenv 动态隔离测试，不吃 ProcessInfo 启动期缓存）
+    static func currentEnvMap() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        for key in ["HOME", "CFFIXED_USER_HOME", "SYNAPSE_HOME", "SYNAPSE_CLI_BIN", "PATH", "PYTHONPATH", "OPENCODE_CONFIG"] {
+            if let raw = getenv(key) {
+                let s = String(cString: raw)
+                if s.isEmpty {
+                    env.removeValue(forKey: key)
+                } else {
+                    env[key] = s
+                }
+            } else {
+                env.removeValue(forKey: key)
+            }
+        }
+        return env
+    }
+
+    /// 解析本机 synapse CLI 路径（优先实时 SYNAPSE_CLI_BIN，其次 PATH / 当前 HOME/.local/bin，最后相邻仓库 bin/synapse）
+    static func resolveSynapseCLIPath() -> String? {
+        let fm = FileManager.default
+        if let rawCustom = getenv("SYNAPSE_CLI_BIN") {
+            let custom = String(cString: rawCustom)
+            if !custom.isEmpty, fm.isExecutableFile(atPath: custom) {
+                return custom
+            }
+        }
+        let execURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        var cur = execURL.deletingLastPathComponent()
+        for _ in 0..<5 {
+            let candidate = cur.appendingPathComponent("bin/synapse").path
+            if fm.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+            cur = cur.deletingLastPathComponent()
+        }
+        if let found = LocalEnvironmentDetector.findExecutable("synapse") {
+            return found
+        }
+        let curHome = getenv("HOME").map { String(cString: $0) } ?? NSHomeDirectory()
+        let localBin = (curHome as NSString).appendingPathComponent(".local/bin/synapse")
+        if fm.isExecutableFile(atPath: localBin) {
+            return localBin
+        }
+        return nil
+    }
+
+    /// 调用 synapse CLI 子命令并透传当前实时环境变量（严防隔离测试串到真实 HOME）
+    static func runSynapseCLI(_ arguments: [String]) -> (exitCode: Int32, json: [String: Any]?, stdout: String) {
+        guard let cli = resolveSynapseCLIPath() else {
+            return (127, nil, "")
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: cli)
+        proc.arguments = arguments
+        proc.environment = currentEnvMap()
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            return (proc.terminationStatus, parsed, text)
+        } catch {
+            return (1, nil, "")
+        }
+    }
 
     /// 自动或手动清理超期/超量历史派单与临时日志，绝不删除运行中或待重试任务
     @discardableResult
@@ -1381,5 +1607,789 @@ struct DispatchTaskSummary {
 
     var relativeTimeText: String {
         L10n.relativeTime(updatedAt)
+    }
+}
+
+// MARK: - 宿主桥接（仅 MCP）统一只读快照、预览与单宿主安全桥接/取消桥接服务
+
+enum HostBridgeState: String, Equatable {
+    case connected = "connected"                  // Synapse 托管且未修改的 MCP 已配置
+    case connectedExternal = "connected_external" // MCP 已配置但为外部自建/用户已修改/可信历史旧项
+    case conflict = "conflict"                    // MCP 配置文件损坏或归属账本损坏
+    case disconnected = "disconnected"            // 未配置 Synapse MCP（仅有历史 Skill 仍视为未桥接）
+
+    static func fromWire(_ raw: String?) -> HostBridgeState {
+        switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "connected":
+            return .connected
+        case "connected_external", "connectedExternal":
+            return .connectedExternal
+        case "conflict":
+            return .conflict
+        default:
+            return .disconnected
+        }
+    }
+}
+
+struct HostBridgeItem: Equatable {
+    let id: String
+    let title: String
+    let installed: Bool
+    let disabled: Bool
+    let mcpConfigured: Bool
+    let mcpOwnership: String          // managed_unmodified / modified_by_user / unverified_provenance / corrupted / absent
+    let mcpSharedWith: [String]
+    let legacyConfirmable: Bool
+    let bridgeState: HostBridgeState
+    let hasManagedMcp: Bool
+    let canCancelManaged: Bool
+    let statusDetail: String
+    let mcpFile: String
+    let ready: Bool
+}
+
+struct HostBridgeSnapshot: Equatable {
+    let hosts: [HostBridgeItem]       // 仅包含本机已安装且 Synapse 支持的宿主集合
+    let totalHostsCount: Int          // 当前本机可用宿主总数（作为分母）
+    let installedCount: Int           // == totalHostsCount
+    let enabledInstalledCount: Int
+    let disabledCount: Int
+    let readyCount: Int
+    let bridgedHostsCount: Int        // 当前可用集合中实际已配置 MCP 的宿主数（作为分子）
+    let conflictCount: Int            // 当前可用集合中配置/账本损坏冲突数
+    let ledgerCorrupted: Bool
+    let supportedHostsCount: Int      // Synapse 支持宿主目录总数（仅内部参考，不作分母）
+
+    init(
+        hosts: [HostBridgeItem],
+        totalHostsCount: Int? = nil,
+        installedCount: Int? = nil,
+        enabledInstalledCount: Int? = nil,
+        disabledCount: Int? = nil,
+        readyCount: Int? = nil,
+        bridgedHostsCount: Int? = nil,
+        conflictCount: Int? = nil,
+        ledgerCorrupted: Bool = false,
+        supportedHostsCount: Int = SynapseConfigStore.agents.count
+    ) {
+        // 单一真源：始终只保留本机已安装且 Synapse 支持的宿主集合，未安装项绝不展示、不占位、不计入分母与统计
+        let filtered = SynapseConfigStore.orderedBridgeHosts(hosts.filter(\.installed))
+        self.hosts = filtered
+        let availCount = filtered.count
+        self.totalHostsCount = totalHostsCount.map { _ in availCount } ?? availCount
+        self.installedCount = installedCount.map { _ in availCount } ?? availCount
+        self.enabledInstalledCount = enabledInstalledCount.map { _ in filtered.filter { !$0.disabled }.count } ?? filtered.filter { !$0.disabled }.count
+        self.disabledCount = disabledCount.map { _ in filtered.filter(\.disabled).count } ?? filtered.filter(\.disabled).count
+        self.readyCount = readyCount.map { _ in filtered.filter(\.ready).count } ?? filtered.filter(\.ready).count
+        self.bridgedHostsCount = bridgedHostsCount.map { _ in
+            filtered.filter { $0.bridgeState == .connected || $0.bridgeState == .connectedExternal }.count
+        } ?? filtered.filter { $0.bridgeState == .connected || $0.bridgeState == .connectedExternal }.count
+        self.conflictCount = conflictCount.map { _ in
+            filtered.filter { $0.bridgeState == .conflict }.count
+        } ?? filtered.filter { $0.bridgeState == .conflict }.count
+        self.ledgerCorrupted = ledgerCorrupted
+        self.supportedHostsCount = supportedHostsCount
+    }
+
+    /// 唯一复用的本机已安装且支持宿主有序集合（已按社区热度相对顺序排布）
+    var availableHosts: [HostBridgeItem] { hosts }
+    var availableCount: Int { hosts.count }
+    var availableBridgedCount: Int { bridgedHostsCount }
+    var availableConflictCount: Int { conflictCount }
+    var availableEnabledCount: Int { enabledInstalledCount }
+
+    func host(id: String) -> HostBridgeItem? {
+        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return hosts.first { $0.id.lowercased() == key }
+    }
+}
+
+struct HostBridgeRemovePreview: Equatable {
+    let ok: Bool
+    let hostId: String
+    let title: String
+    let mcpAction: String
+    let mcpFile: String
+    let willRemovePaths: [String]
+    let willPreserveItems: [String]
+    let refusedReasons: [String]
+    let canProceed: Bool
+    let reloadRequired: Bool
+    let legacyConfirmToken: String?
+    let legacyCommandSummary: String?
+    let legacyEnvKeys: [String]       // 仅键名，绝不含值
+}
+
+struct HostBridgeActionResult: Equatable {
+    let ok: Bool
+    let action: String                // "apply" | "remove" | "apply_all"
+    let hostId: String?               // nil 表示批量
+    let reloadRequired: Bool
+    let changed: Bool
+    let refusedReason: String?
+    let messageZh: String
+    let messageEn: String
+    let refreshedSnapshot: HostBridgeSnapshot?
+}
+
+extension SynapseConfigStore {
+    /// 社区热度固定顺序（仅用于宿主桥接网格卡片，不影响路由/监控台等其他视图；静态常量，零联网/零遥测）
+    static var hostBridgePopularityOrder: [String] {
+        ["claude", "codex", "cursor", "agy", "opencode", "windsurf", "gemini", "zcode"]
+    }
+
+    /// 按指定顺序（缺省使用 hostBridgePopularityOrder）重排宿主数组，确保入选宿主相对顺序稳定不丢不重
+    static func orderedBridgeHosts(_ hosts: [HostBridgeItem], order: [String]? = nil) -> [HostBridgeItem] {
+        let effectiveOrder = order ?? hostBridgePopularityOrder
+        var byId: [String: HostBridgeItem] = [:]
+        var uniqueOrderInInput: [String] = []
+        for item in hosts {
+            let key = item.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if byId[key] == nil {
+                byId[key] = item
+                uniqueOrderInInput.append(key)
+            }
+        }
+        var result: [HostBridgeItem] = []
+        result.reserveCapacity(byId.count)
+        var emitted = Set<String>()
+        for rawId in effectiveOrder {
+            let key = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !emitted.contains(key), let item = byId[key] {
+                result.append(item)
+                emitted.insert(key)
+            }
+        }
+        for key in uniqueOrderInInput where !emitted.contains(key) {
+            if let item = byId[key] {
+                result.append(item)
+                emitted.insert(key)
+            }
+        }
+        return result
+    }
+
+    private final class BridgePipeDataBox: @unchecked Sendable {
+        var data = Data()
+    }
+
+    private static func runSynapseCLIDetailed(
+        _ arguments: [String]
+    ) -> (exitCode: Int32, json: [String: Any]?, errorJson: [String: Any]?, stdout: String, stderr: String) {
+        guard let cli = resolveSynapseCLIPath() else {
+            return (127, nil, ["error": "cli_not_found"], "", "")
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: cli)
+        proc.arguments = arguments
+        proc.environment = currentEnvMap()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+            let errBox = BridgePipeDataBox()
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.wait()
+            proc.waitUntilExit()
+            let outText = String(data: outData, encoding: .utf8) ?? ""
+            let errText = String(data: errBox.data, encoding: .utf8) ?? ""
+            let parsedOut = (try? JSONSerialization.jsonObject(with: outData)) as? [String: Any]
+            let parsedErr = (try? JSONSerialization.jsonObject(with: errBox.data)) as? [String: Any]
+            return (proc.terminationStatus, parsedOut, parsedErr, outText, errText)
+        } catch {
+            return (1, nil, ["error": "cli_launch_failed"], "", "")
+        }
+    }
+
+    private static func bridgeStringArray(_ raw: Any?) -> [String] {
+        guard let arr = raw as? [Any] else { return [] }
+        return arr.compactMap { $0 as? String }
+    }
+
+    private static func isLegacySkillPath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.hasSuffix("/skill.md") || lower.contains("/skills/")
+    }
+
+    private static func isLegacySkillReason(_ code: String) -> Bool {
+        code.lowercased().contains("skill")
+    }
+
+    /// 严格按 MCP 字段解析单个宿主状态，完全忽略任何历史 Skill 字段与旧版 partial 状态，
+    /// 确保同时兼容 R16 MCP-only integrate.py 与任何历史快照。
+    static func parseBridgeHostItem(_ raw: [String: Any], ledgerCorrupted: Bool = false) -> HostBridgeItem? {
+        guard let id = raw["id"] as? String, !id.isEmpty else { return nil }
+        let title = (raw["title"] as? String) ?? DispatchTaskSummary.agentDisplayName(id)
+        let installed = (raw["installed"] as? Bool) ?? false
+        let disabled = (raw["disabled"] as? Bool) ?? false
+        let mcpConfigured = (raw["mcpConfigured"] as? Bool) ?? false
+        let rawOwnership = (raw["mcpOwnership"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mcpOwnership: String = {
+            if let own = rawOwnership, !own.isEmpty {
+                return own
+            }
+            return mcpConfigured ? "unverified_provenance" : "absent"
+        }()
+        let mcpSharedWith = bridgeStringArray(raw["mcpSharedWith"])
+        let legacyConfirmable = !ledgerCorrupted && ((raw["legacyConfirmable"] as? Bool) ?? false) && mcpSharedWith.isEmpty
+        let mcpFile = (raw["mcpFile"] as? String) ?? ""
+        let hasManagedMcp = !ledgerCorrupted && (mcpOwnership == "managed_unmodified") && mcpConfigured
+
+        let bridgeState: HostBridgeState
+        if !installed {
+            bridgeState = .disconnected
+        } else if ledgerCorrupted || mcpOwnership == "corrupted" {
+            bridgeState = .conflict
+        } else if mcpConfigured {
+            bridgeState = hasManagedMcp ? .connected : .connectedExternal
+        } else {
+            bridgeState = .disconnected
+        }
+
+        let canCancelManaged: Bool
+        if !installed || ledgerCorrupted || mcpOwnership == "corrupted" {
+            canCancelManaged = false
+        } else {
+            canCancelManaged = (hasManagedMcp && mcpSharedWith.isEmpty) || legacyConfirmable
+        }
+
+        let statusDetail: String
+        if !installed {
+            statusDetail = "not_installed"
+        } else if ledgerCorrupted {
+            statusDetail = "corrupted_ledger"
+        } else if mcpOwnership == "corrupted" {
+            statusDetail = "corrupted_config"
+        } else if disabled {
+            statusDetail = "disabled_route"
+        } else if bridgeState == .connectedExternal {
+            if legacyConfirmable {
+                statusDetail = "legacy_confirmable"
+            } else if mcpOwnership == "modified_by_user" {
+                statusDetail = "modified_by_user"
+            } else {
+                statusDetail = "external_unmanaged"
+            }
+        } else if bridgeState == .connected {
+            statusDetail = mcpSharedWith.isEmpty ? "ok" : "shared_config"
+        } else {
+            statusDetail = "disconnected"
+        }
+
+        let ready = installed && !disabled && !ledgerCorrupted && mcpConfigured && mcpOwnership != "corrupted"
+        return HostBridgeItem(
+            id: id,
+            title: title,
+            installed: installed,
+            disabled: disabled,
+            mcpConfigured: mcpConfigured,
+            mcpOwnership: mcpOwnership,
+            mcpSharedWith: mcpSharedWith,
+            legacyConfirmable: legacyConfirmable,
+            bridgeState: bridgeState,
+            hasManagedMcp: hasManagedMcp,
+            canCancelManaged: canCancelManaged,
+            statusDetail: statusDetail,
+            mcpFile: mcpFile,
+            ready: ready
+        )
+    }
+
+    static func parseHostBridgeSnapshot(from json: [String: Any]) -> HostBridgeSnapshot? {
+        guard let rawHosts = json["hosts"] as? [[String: Any]] else {
+            return nil
+        }
+        let ledgerCorrupted = (json["ledgerCorrupted"] as? Bool) ?? false
+        let installedItems = rawHosts.compactMap { parseBridgeHostItem($0, ledgerCorrupted: ledgerCorrupted) }.filter(\.installed)
+        let supportedHostsCount = optionalInt(json["supportedHostsCount"]) ?? agents.count
+        return HostBridgeSnapshot(
+            hosts: installedItems,
+            ledgerCorrupted: ledgerCorrupted,
+            supportedHostsCount: supportedHostsCount
+        )
+    }
+
+    static func parseHostBridgeRemovePreview(from json: [String: Any], requestedHostId: String) -> HostBridgeRemovePreview {
+        let ok = (json["ok"] as? Bool) ?? false
+        let resolvedId = (json["id"] as? String) ?? requestedHostId
+        let title = (json["title"] as? String) ?? DispatchTaskSummary.agentDisplayName(resolvedId)
+        let mcpAction = (json["mcpAction"] as? String) ?? "absent"
+        let rawPaths = bridgeStringArray(json["willRemovePaths"]).filter { !isLegacySkillPath($0) }
+        let rawPreserve = bridgeStringArray(json["willPreserveItems"]).filter { $0.range(of: "skill", options: .caseInsensitive) == nil }
+        var refusedReasons = bridgeStringArray(json["refusedReasons"]).filter { !isLegacySkillReason($0) }
+
+        var legacyConfirmToken: String? = nil
+        var legacyCommandSummary: String? = nil
+        var legacyEnvKeys: [String] = []
+        var legacyMcpFile: String = ""
+        if let lp = json["legacyPreview"] as? [String: Any] {
+            if let tok = lp["confirmToken"] as? String, !tok.isEmpty {
+                legacyConfirmToken = tok
+            }
+            if let f = lp["mcpFile"] as? String, !f.isEmpty {
+                legacyMcpFile = f
+            }
+            if let summary = lp["commandSummary"] as? String, !summary.isEmpty {
+                legacyCommandSummary = summary
+            } else if let cmd = (lp["command"] as? String) ?? (lp["executable"] as? String), !cmd.isEmpty {
+                let args = bridgeStringArray(lp["args"])
+                legacyCommandSummary = ([cmd] + args).joined(separator: " ")
+            }
+            // 仅保留环境变量键名，绝不接受包含 '=' 的值片段
+            legacyEnvKeys = bridgeStringArray(lp["envKeys"]).filter { !$0.isEmpty && !$0.contains("=") }
+        }
+
+        let mcpFile = (json["mcpFile"] as? String) ?? rawPaths.first ?? legacyMcpFile
+        let mcpWillAct = (mcpAction == "will_remove_managed" || (mcpAction == "needs_legacy_confirm" && legacyConfirmToken != nil))
+        let blockedByCorruption = refusedReasons.contains("refused_corrupted_ledger")
+            || refusedReasons.contains("corrupted_ledger")
+            || refusedReasons.contains("refused_corrupted_config")
+            || mcpAction == "keep_corrupted"
+        let canProceed = ok && mcpWillAct && !blockedByCorruption
+        let reloadRequired = canProceed ? ((json["reloadRequired"] as? Bool) ?? true) : false
+
+        if !canProceed && refusedReasons.isEmpty {
+            switch mcpAction {
+            case "keep_modified_by_user":
+                refusedReasons.append("refused_modified_by_user")
+            case "keep_unverified":
+                refusedReasons.append("refused_unverified_provenance")
+            case "keep_shared":
+                refusedReasons.append("refused_shared_config_in_use")
+            case "keep_corrupted":
+                refusedReasons.append("refused_corrupted_config")
+            case "not_installed":
+                refusedReasons.append("host_not_installed")
+            default:
+                refusedReasons.append("no_managed_entries")
+            }
+        }
+
+        return HostBridgeRemovePreview(
+            ok: ok,
+            hostId: resolvedId,
+            title: title,
+            mcpAction: mcpAction,
+            mcpFile: mcpFile,
+            willRemovePaths: canProceed ? rawPaths : [],
+            willPreserveItems: rawPreserve,
+            refusedReasons: refusedReasons,
+            canProceed: canProceed,
+            reloadRequired: reloadRequired,
+            legacyConfirmToken: canProceed ? legacyConfirmToken : nil,
+            legacyCommandSummary: legacyCommandSummary,
+            legacyEnvKeys: legacyEnvKeys
+        )
+    }
+
+    private static func bridgeReasonBilingual(_ code: String, title: String) -> (zh: String, en: String) {
+        switch code {
+        case "host_not_installed", "not_installed":
+            return (
+                "\(title) 未安装，未写入配置文件",
+                "\(title) is not installed; no config files were created"
+            )
+        case "agent_disabled_requires_reenable", "agent_disabled":
+            return (
+                "无法桥接：\(title) 当前在「神经突触与路由」页已禁用，请先启用路由后再桥接",
+                "Cannot bridge: \(title) is disabled in Synapse & Routing; re-enable it first"
+            )
+        case "corrupted_integration_ledger", "refused_corrupted_ledger":
+            return (
+                "无法操作：Synapse 归属账本 integrations.json 已损坏，已中止且未改动任何宿主配置",
+                "Blocked: Synapse ownership ledger integrations.json is corrupted; aborted without modifying host configs"
+            )
+        case "refused_corrupted_config":
+            return (
+                "无法操作：\(title) 的 MCP 配置文件语法损坏，已中止且原文件未改动，请先人工修复",
+                "Blocked: \(title) MCP config file is corrupted; aborted with file untouched — please repair manually"
+            )
+        case "refused_custom_entry", "already_present_custom":
+            return (
+                "已保护保留：\(title) 中已有外部自建或自定义 MCP 条目（未覆盖）",
+                "Preserved: \(title) has an external or custom MCP entry (not overwritten)"
+            )
+        case "refused_modified_by_user":
+            return (
+                "无法自动撤销：\(title) 中的 agent-synapse MCP 已被手动修改，已保护保留",
+                "Cannot auto-disconnect: agent-synapse MCP in \(title) was modified manually and preserved safely"
+            )
+        case "refused_unverified_provenance":
+            return (
+                "无法自动撤销：\(title) 中的 MCP 为外部接入（非 Synapse 托管），已保护保留",
+                "Cannot auto-disconnect: MCP in \(title) is externally managed (not installed by Synapse) and preserved safely"
+            )
+        case "refused_shared_config_in_use":
+            return (
+                "无法安全撤销：\(title) 的 MCP 配置文件正与其他启用中的宿主共享，已保护保留",
+                "Cannot safely disconnect: \(title) MCP config is shared with another enabled host and preserved safely"
+            )
+        case "refused_confirmation_mismatch", "invalid_legacy_confirm_token",
+             "legacy_confirm_requires_single_host_mcp_only", "legacy_confirm_requires_single_host":
+            return (
+                "二次确认令牌无效、已过期或配置已变化，操作已中止且未改动原文件",
+                "Confirmation token is invalid, stale, or mismatched; aborted with config untouched"
+            )
+        case "refused_concurrent_modification":
+            return (
+                "\(title) 配置文件在写入前发生并发变更，已保护保留最新内容，请重试",
+                "\(title) config changed concurrently before write; latest file preserved, please retry"
+            )
+        case "cli_not_found":
+            return (
+                "未找到 synapse CLI 可执行文件，无法执行宿主桥接",
+                "synapse CLI executable not found; unable to run host bridge operation"
+            )
+        default:
+            if code.hasPrefix("write_failed:") || code.hasPrefix("rolled_back_") {
+                return (
+                    "\(title) 写入失败并已回滚（\(code)），原配置保持完好，可修复后重试",
+                    "\(title) write failed and rolled back (\(code)); original config preserved and retryable"
+                )
+            }
+            return (
+                "\(title) 操作未完成（\(code)）",
+                "\(title) operation incomplete (\(code))"
+            )
+        }
+    }
+
+    /// 同步读取本机已安装且 Synapse 支持的宿主真实 MCP 桥接状态（调用 `synapse integrate status`，由 UI 在后台线程调用）
+    static func loadHostBridgeSnapshot() -> HostBridgeSnapshot? {
+        let res = runSynapseCLIDetailed(["integrate", "status"])
+        guard res.exitCode == 0, let json = res.json else {
+            return nil
+        }
+        return parseHostBridgeSnapshot(from: json)
+    }
+
+    /// 只读预览单宿主取消 MCP 桥接的精确影响（调用 `synapse integrate preview-remove --host <id>`）
+    static func previewHostBridgeRemoval(hostId: String) -> HostBridgeRemovePreview? {
+        let cleanId = hostId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanId.isEmpty, cleanId != "all" else { return nil }
+        let res = runSynapseCLIDetailed(["integrate", "preview-remove", "--host", cleanId])
+        guard res.exitCode == 0, let json = res.json else {
+            return nil
+        }
+        return parseHostBridgeRemovePreview(from: json, requestedHostId: cleanId)
+    }
+
+    /// 单宿主 MCP 桥接（调用 `synapse integrate apply --host <id> --mcp-only` 后自动回读全量快照，绝不写入任何 Skill）
+    static func applyHostBridge(hostId: String) -> HostBridgeActionResult {
+        let cleanId = hostId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallbackTitle = DispatchTaskSummary.agentDisplayName(cleanId)
+        guard !cleanId.isEmpty, cleanId != "all" else {
+            let snap = loadHostBridgeSnapshot()
+            return HostBridgeActionResult(
+                ok: false,
+                action: "apply",
+                hostId: cleanId.isEmpty ? nil : cleanId,
+                reloadRequired: false,
+                changed: false,
+                refusedReason: "invalid_host",
+                messageZh: "无效的宿主标识",
+                messageEn: "Invalid host identifier",
+                refreshedSnapshot: snap
+            )
+        }
+
+        let res = runSynapseCLIDetailed(["integrate", "apply", "--host", cleanId, "--mcp-only"])
+        let refreshed = loadHostBridgeSnapshot()
+
+        guard let json = res.json else {
+            let errCode = (res.errorJson?["error"] as? String) ?? (res.exitCode == 127 ? "cli_not_found" : "cli_failed")
+            let msg = bridgeReasonBilingual(errCode, title: fallbackTitle)
+            return HostBridgeActionResult(
+                ok: false,
+                action: "apply",
+                hostId: cleanId,
+                reloadRequired: false,
+                changed: false,
+                refusedReason: errCode,
+                messageZh: msg.zh,
+                messageEn: msg.en,
+                refreshedSnapshot: refreshed
+            )
+        }
+
+        let resultsArr = (json["results"] as? [[String: Any]]) ?? []
+        let first = resultsArr.first { ($0["id"] as? String)?.lowercased() == cleanId } ?? resultsArr.first ?? [:]
+        let title = (first["title"] as? String) ?? fallbackTitle
+        let ledgerError = json["ledgerError"] as? String
+        let skipped = first["skipped"] as? String
+        let mcpCode = (first["mcp"] as? String) ?? ""
+        let topOk = (json["ok"] as? Bool) ?? (res.exitCode == 0)
+        let itemOk = (first["ok"] as? Bool) ?? topOk
+        let mcpChanged = (mcpCode == "updated" || mcpCode == "installed")
+        let changed = mcpChanged
+        let reloadRequired = (first["reloadRequired"] as? Bool) ?? mcpChanged
+
+        var refusalCodes: [String] = []
+        if let le = ledgerError, !le.isEmpty { refusalCodes.append(le) }
+        if let sk = skipped, !sk.isEmpty { refusalCodes.append(sk) }
+        if mcpCode.hasPrefix("refused_") || mcpCode == "already_present_custom"
+            || mcpCode.hasPrefix("write_failed") || mcpCode.hasPrefix("rolled_back_") {
+            refusalCodes.append(mcpCode)
+        }
+        let primaryRefused = refusalCodes.first
+
+        let succeeded: Bool
+        if res.exitCode != 0 || !topOk || !itemOk || ledgerError != nil || skipped != nil {
+            succeeded = false
+        } else if changed {
+            succeeded = true
+        } else if primaryRefused != nil {
+            succeeded = false
+        } else {
+            succeeded = true
+        }
+
+        let messageZh: String
+        let messageEn: String
+        if let le = ledgerError, !le.isEmpty {
+            let m = bridgeReasonBilingual(le, title: title)
+            messageZh = m.zh; messageEn = m.en
+        } else if let sk = skipped, !sk.isEmpty {
+            let m = bridgeReasonBilingual(sk, title: title)
+            messageZh = m.zh; messageEn = m.en
+        } else if !succeeded, let ref = primaryRefused {
+            let m = bridgeReasonBilingual(ref, title: title)
+            messageZh = m.zh; messageEn = m.en
+        } else if changed {
+            if reloadRequired {
+                messageZh = "已为 \(title) 写入 Synapse MCP 配置；已打开的 \(title) 需重载 MCP 或重启宿主后生效"
+                messageEn = "Configured Synapse MCP for \(title); reload MCP or restart running \(title) to take effect"
+            } else {
+                messageZh = "已为 \(title) 写入 Synapse MCP 配置"
+                messageEn = "Configured Synapse MCP for \(title)"
+            }
+        } else {
+            messageZh = "\(title) 已配置 Synapse MCP，无需重复写入（如宿主已打开请确认已重载 MCP）"
+            messageEn = "Synapse MCP is already configured for \(title); no changes needed (reload running host if needed)"
+        }
+
+        return HostBridgeActionResult(
+            ok: succeeded,
+            action: "apply",
+            hostId: cleanId,
+            reloadRequired: reloadRequired,
+            changed: changed,
+            refusedReason: primaryRefused,
+            messageZh: messageZh,
+            messageEn: messageEn,
+            refreshedSnapshot: refreshed
+        )
+    }
+
+    /// 单宿主取消 MCP 桥接（严格只移除经归属核验或二次确认的 MCP，绝不触碰任何 Skill；操作后自动回读全量快照）
+    static func removeHostBridge(hostId: String, confirmLegacyToken: String? = nil) -> HostBridgeActionResult {
+        let cleanId = hostId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallbackTitle = DispatchTaskSummary.agentDisplayName(cleanId)
+        guard !cleanId.isEmpty, cleanId != "all" else {
+            let snap = loadHostBridgeSnapshot()
+            return HostBridgeActionResult(
+                ok: false,
+                action: "remove",
+                hostId: cleanId.isEmpty ? nil : cleanId,
+                reloadRequired: false,
+                changed: false,
+                refusedReason: "invalid_host",
+                messageZh: "无效的宿主标识",
+                messageEn: "Invalid host identifier",
+                refreshedSnapshot: snap
+            )
+        }
+
+        var args = ["integrate", "remove", "--host", cleanId]
+        if let rawTok = confirmLegacyToken?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTok.isEmpty {
+            // 兼容旧版 bridge 作用域令牌（不附 --mcp-only）与 mcp-only 作用域令牌（附 --mcp-only）；
+            // 在新版 MCP-only integrate.py 中两者均只移除经确认的历史 MCP，绝不触碰 Skill。
+            if !rawTok.hasPrefix("legacy-rm-bridge-") {
+                args.append("--mcp-only")
+            }
+            args.append(contentsOf: ["--confirm-legacy", rawTok])
+        } else {
+            args.append("--mcp-only")
+        }
+        let res = runSynapseCLIDetailed(args)
+        let refreshed = loadHostBridgeSnapshot()
+
+        guard let json = res.json else {
+            let errCode = (res.errorJson?["error"] as? String) ?? (res.exitCode == 127 ? "cli_not_found" : "cli_failed")
+            let msg = bridgeReasonBilingual(errCode, title: fallbackTitle)
+            return HostBridgeActionResult(
+                ok: false,
+                action: "remove",
+                hostId: cleanId,
+                reloadRequired: false,
+                changed: false,
+                refusedReason: errCode,
+                messageZh: msg.zh,
+                messageEn: msg.en,
+                refreshedSnapshot: refreshed
+            )
+        }
+
+        let resultsArr = (json["results"] as? [[String: Any]]) ?? []
+        let first = resultsArr.first { ($0["id"] as? String)?.lowercased() == cleanId } ?? resultsArr.first ?? [:]
+        let title = (first["title"] as? String) ?? fallbackTitle
+        let ledgerError = json["ledgerError"] as? String
+        let mcpCode = (first["mcp"] as? String) ?? ""
+        let topOk = (json["ok"] as? Bool) ?? (res.exitCode == 0)
+        let itemOk = (first["ok"] as? Bool) ?? topOk
+        let mcpRemoved = (mcpCode == "removed")
+        let changed = mcpRemoved
+        let reloadRequired = (first["reloadRequired"] as? Bool) ?? mcpRemoved
+
+        var refusalCodes: [String] = []
+        if let le = ledgerError, !le.isEmpty { refusalCodes.append(le) }
+        if mcpCode.hasPrefix("refused_") || mcpCode.hasPrefix("write_failed") || mcpCode.hasPrefix("rolled_back_") {
+            refusalCodes.append(mcpCode)
+        }
+        let primaryRefused = refusalCodes.first
+        let isAbsent = (mcpCode == "absent")
+
+        let succeeded: Bool
+        if res.exitCode != 0 || !topOk || !itemOk || ledgerError != nil {
+            succeeded = false
+        } else if changed || isAbsent {
+            succeeded = true
+        } else {
+            succeeded = false
+        }
+
+        let messageZh: String
+        let messageEn: String
+        if let le = ledgerError, !le.isEmpty {
+            let m = bridgeReasonBilingual(le, title: title)
+            messageZh = m.zh; messageEn = m.en
+        } else if !succeeded, let ref = primaryRefused {
+            let m = bridgeReasonBilingual(ref, title: title)
+            messageZh = m.zh; messageEn = m.en
+        } else if changed {
+            if reloadRequired {
+                messageZh = "已取消 \(title) 的 Synapse MCP 桥接（自定义配置与会话历史已保留）；已打开的 \(title) 需重载 MCP 或重启宿主后生效"
+                messageEn = "Disconnected Synapse MCP for \(title) (your custom configs & history preserved); reload MCP or restart running \(title) to take effect"
+            } else {
+                messageZh = "已取消 \(title) 的 Synapse MCP 桥接（自定义配置与会话历史已保留）"
+                messageEn = "Disconnected Synapse MCP for \(title) (your custom configs & history preserved)"
+            }
+        } else {
+            messageZh = "\(title) 当前未配置 Synapse MCP，未改动任何文件"
+            messageEn = "No Synapse MCP entry present for \(title); no files were changed"
+        }
+
+        return HostBridgeActionResult(
+            ok: succeeded,
+            action: "remove",
+            hostId: cleanId,
+            reloadRequired: reloadRequired,
+            changed: changed,
+            refusedReason: primaryRefused,
+            messageZh: messageZh,
+            messageEn: messageEn,
+            refreshedSnapshot: refreshed
+        )
+    }
+
+    /// 批量「一键桥接全部」（调用 `synapse integrate apply --mcp-only` 后自动回读全量快照，绝不写入任何 Skill）
+    static func applyAllHostBridges() -> HostBridgeActionResult {
+        let res = runSynapseCLIDetailed(["integrate", "apply", "--mcp-only"])
+        let refreshed = loadHostBridgeSnapshot()
+
+        guard let json = res.json else {
+            let errCode = (res.errorJson?["error"] as? String) ?? (res.exitCode == 127 ? "cli_not_found" : "cli_failed")
+            let msg = bridgeReasonBilingual(errCode, title: "Synapse")
+            return HostBridgeActionResult(
+                ok: false,
+                action: "apply_all",
+                hostId: nil,
+                reloadRequired: false,
+                changed: false,
+                refusedReason: errCode,
+                messageZh: msg.zh,
+                messageEn: msg.en,
+                refreshedSnapshot: refreshed
+            )
+        }
+
+        let ledgerError = json["ledgerError"] as? String
+        let topOk = (json["ok"] as? Bool) ?? (res.exitCode == 0)
+        let resultsArr = (json["results"] as? [[String: Any]]) ?? []
+        var updatedCount = 0
+        var reloadRequired = false
+        var disabledSkipped = 0
+        var firstRefused: String? = ledgerError
+
+        for item in resultsArr {
+            let mcpCode = (item["mcp"] as? String) ?? ""
+            let skipped = item["skipped"] as? String
+            if mcpCode == "updated" || mcpCode == "installed" {
+                updatedCount += 1
+            }
+            if (item["reloadRequired"] as? Bool) == true || mcpCode == "updated" || mcpCode == "installed" {
+                reloadRequired = true
+            }
+            if skipped == "agent_disabled" {
+                disabledSkipped += 1
+            }
+            if firstRefused == nil {
+                if mcpCode.hasPrefix("refused_") || mcpCode.hasPrefix("write_failed") || mcpCode.hasPrefix("rolled_back_") {
+                    firstRefused = mcpCode
+                }
+            }
+        }
+
+        let succeeded = (res.exitCode == 0) && topOk && (ledgerError == nil)
+        let changed = updatedCount > 0
+        let bridged = refreshed?.availableBridgedCount ?? 0
+        let total = refreshed?.availableCount ?? 0
+
+        let messageZh: String
+        let messageEn: String
+        if let le = ledgerError {
+            let m = bridgeReasonBilingual(le, title: "Synapse")
+            messageZh = m.zh; messageEn = m.en
+        } else if total == 0 {
+            messageZh = "未检测到本机已安装且支持的宿主（0/0），未写入任何配置"
+            messageEn = "No supported hosts detected on this Mac (0/0); no configs were written"
+        } else if !succeeded {
+            let reason = firstRefused ?? "apply_partial_error"
+            messageZh = "批量桥接未全部成功（\(reason)），当前已接入 \(bridged)/\(total)；请展开查看冲突宿主原因"
+            messageEn = "Batch bridge completed with errors (\(reason)), bridged \(bridged)/\(total); expand to inspect conflicting hosts"
+        } else if changed {
+            let disZh = disabledSkipped > 0 ? "（已跳过 \(disabledSkipped) 个路由已禁用宿主）" : ""
+            let disEn = disabledSkipped > 0 ? " (\(disabledSkipped) disabled skipped)" : ""
+            let relZh = reloadRequired ? "；已打开宿主需重载 MCP 或重启后生效" : ""
+            let relEn = reloadRequired ? "; reload MCP or restart running hosts to take effect" : ""
+            messageZh = "已为 \(updatedCount) 家宿主写入 Synapse MCP 配置，当前已接入 \(bridged)/\(total)\(disZh)\(relZh)"
+            messageEn = "Configured Synapse MCP for \(updatedCount) host(s), bridged \(bridged)/\(total)\(disEn)\(relEn)"
+        } else {
+            let disZh = disabledSkipped > 0 ? "（已跳过 \(disabledSkipped) 个路由已禁用宿主）" : ""
+            let disEn = disabledSkipped > 0 ? " (\(disabledSkipped) disabled skipped)" : ""
+            messageZh = "所有本机已安装且启用的宿主均已配置 Synapse MCP（当前已接入 \(bridged)/\(total)）\(disZh)"
+            messageEn = "All locally installed enabled hosts already have Synapse MCP configured (\(bridged)/\(total))\(disEn)"
+        }
+
+        return HostBridgeActionResult(
+            ok: succeeded,
+            action: "apply_all",
+            hostId: nil,
+            reloadRequired: reloadRequired,
+            changed: changed,
+            refusedReason: firstRefused,
+            messageZh: messageZh,
+            messageEn: messageEn,
+            refreshedSnapshot: refreshed
+        )
     }
 }

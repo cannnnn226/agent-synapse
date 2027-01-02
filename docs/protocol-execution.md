@@ -37,13 +37,37 @@ synapse config set --agent gemini --mode cli
 synapse run --to gemini --transport auto --prompt "概括项目结构"
 ```
 
-MCP 调用 `synapse_config` 时可传 `{"action":"set","agent":"gemini","mode":"cli"}`。此时新任务只用 `gemini -p`。切到 `acp` 后，`auto` 按 ACP 策略执行。指定 `gemini:<session>` 在 CLI 模式下会返回 `session_resume_unsupported`。向 Gemini 原会话 `send`、`reply` 或回传时，缺少可靠绑定会返回 `cli_session_binding_unsupported`，不会新建会话、改走 ACP 或发送通知。
+MCP 调用 `synapse_config` 时可传 `{"action":"set","agent":"gemini","mode":"cli"}`。此时新任务只用 `gemini -p`。切到 `acp` 后，`auto` 按 ACP 策略执行。
 
-在 `synapse agents` 和 `synapse_agents` 的 `protocolRuntimes.agents` 中，`supportsCliRun` 表示支持用 CLI 发起新任务，`supportsCliWake` 表示支持 CLI 原会话回传。分别查看 `cliBinary` 和 `recommendedTransport` 以确认本机程序和当前策略建议。路由禁止协议执行或选定协议缺少可用程序时，推荐值为 `null`。策略拒绝原因见 `protocolRunBlockedReason`。自定义 ACP 命令的可执行性由启动结果确认。
+给 `run` 或 `synapse_run` 指定 `gemini:<session>` 时，内置 CLI 和内置 ACP 均返回 `session_resume_unsupported`。Gemini CLI 可以按 UUID 恢复磁盘历史，但无法凭此确认正在运行的客户端收到了请求。内置 `gemini --acp` 每次启动独立的 stdio 服务，无法通过会话 ID 访问另一条连接中的原会话。
+
+- 路由策略允许后，显式 `acp` 和选中内置 ACP 的 `auto` 在建单前返回 `status=error`、`deliveryState=rejected`、`autoResendAllowed=false`。前台和后台都不分配任务 ID、不启动进程、不改走其他通道或新会话。
+- 若可信的自定义 ACP 服务能绑定原会话，仍可通过单次命令或配置指定它。服务负责核对传入的会话 ID。若后台执行前配置被移除，执行器会再次检查并拒绝使用内置 ACP 续跑。
+- `send`、`reply` 和回传使用独立的投递策略。Gemini 缺少原会话绑定时，CLI 和 ACP 分别报告 `cli_session_binding_unsupported` 和 `acp_session_binding_unsupported`。
+
+### 为 OpenCode 显式选择 CLI
+
+OpenCode 默认使用 ACP。仅在明确选择 `synapse config set --agent opencode --mode cli` 或批量设置 `--agent all --mode cli` 后，受配置约束的 `auto` 才用 `opencode run` 执行新任务。CLI 模式下指定原会话会得到 `session_resume_unsupported`，向原会话投递会得到 `cli_session_binding_unsupported`，已有 HTTP 绑定也不会代发。用 `--agent opencode --mode auto` 恢复默认设置。
+
+## 用能力清单选择入口
+
+命令行运行 `synapse agents` 或调用 MCP 的 `synapse_agents`。按目标名称查看以下字段。清单只检查注册表、配置和程序路径，不探测登录、服务、窗口或会话是否就绪。
+
+| 需求 | 判断依据 |
+| --- | --- |
+| 发起登记 | 查看 `hostCapabilities.<name>.supportsPrepareCaller` 和 `enabled`。八家内置宿主均能作为发起方，禁用时拒绝。 |
+| 监听原会话 | `adapters` 只列出已注册监听器。目标须有 `supportsPrepareWatch=true`，且 `prepareBlockedReason` 为空。已知目标缺监听器时，`prepare` 返回 `prepare_watch_unsupported`。未知宿主或端点格式错误仍返回 `invalid_endpoint`。 |
+| 确认原会话收件 | 查看 `receiptBackend` 和 `verifiedDeliveryBlockedReason`。Gemini、Cursor、Windsurf 缺少内置实收依据，桌面或终端操作成功也无法签收。`notify` 仅提醒。以本次实际投递的 `receiptVerified` 为准。 |
+| 绑定 OpenCode 原会话 | `requiresBinding=true` 时，先用 `bind-session` 登记可信回环服务，再用 `send` 投递和 `bound-recheck` 复核。绑定通道独立于外层终端。缺绑定或绑定撤销时分别为 `binding_not_found` 或 `binding_revoked`。 |
+| 新任务 | 查看 `protocolRuntimes.agents.<name>.recommendedTransport`。为 `null` 时，分别查看策略限制 `protocolRunBlockedReason` 和程序缺失等 `protocolRunUnavailableReason`。自定义 ACP 只检查首个程序，脚本、参数和协议仍需启动后验证。 |
+| 区分程序与通道 | `supportsCliRun`、`supportsAcpRun`、`supportsAcpx` 是执行器能力。`cliBinary`、`acpAvailable`、`acpxAvailable` 是本机探测结果。`acpxIssue` 区分 `missing_acpx` 与 `unsupported_acpx_agent`。原会话 CLI 回传另看 `supportsCliWake`。 |
+| 向终端窗格发送 | 查看 `supportsTerminalPane` 及 `terminalDrivers`。WezTerm、iTerm2 和 Terminal 须通过程序、窗格归属与草稿核验。Ghostty 缺少输入态证明，Wave 和 Warp 缺少后台窗格驱动。 |
+
+例如，从 Cursor 发起新任务时，若 Gemini 的 `recommendedTransport` 为 `cli`，可用 `synapse run --from "cursor:$SESSION_ID" --to gemini --prompt "概括项目结构"`。若目标是已有 Gemini 会话，则无法用这个新任务证明原会话收件。
 
 ## 会话归属与失败处理
 
-- 给 `--to <agent>:<session>` 指定会话后，ACP 把 ID 交给服务端核对。原生 CLI 的续跑目前只接入 Claude 与 AGY。其他原生命令和 `acpx exec` 会返回 `session_resume_unsupported`，避免另开任务冒充续跑。
+- 给 `--to <agent>:<session>` 指定会话后，允许续跑的 ACP 通道把 ID 交给服务端核对。原生 CLI 的续跑目前只接入 Claude 与 AGY。其他原生命令和 `acpx exec` 会返回 `session_resume_unsupported`，避免另开任务冒充续跑。
 - 新任务优先采用 Codex 标准错误流中的唯一会话回执。缺少回执时，只有前后快照能推断出唯一新增会话才填入 ID。快照是启发式判断，不能证明会话所有权。并发时请按任务 ID 取结果。
 - ACP 忽略标有其他会话 ID 的消息片段。`session/prompt` 终态必须显式携带 `stopReason` 或 `stop_reason` 字符串字段且值为 `end_turn`（两字段并存时须同为 `end_turn`）；字段缺失（`acp_missing_stop_reason`）、非字符串或纯空白（`acp_invalid_stop_reason`）、两字段取值矛盾（`acp_conflicting_stop_reason`）、非 `end_turn` 取消/截断（`acp_incomplete:<reason>`），以及终态会话不匹配、异常中断和空结果一律判失败且清空正文，不交付已收到的半截流式片段。自定义服务应返回明确的 `stopReason=end_turn`（或等价 `stop_reason=end_turn`）和有效文本。
 
@@ -53,4 +77,4 @@ POSIX 上，ACP 的初始化、发请求和读响应共用本次任务的超时�
 
 ## 离线复验
 
-在仓库根目录执行 `python3 -B -W error -m unittest discover -s tests -v`。通道与会话用例见 [路由测试](../tests/test_protocol_routing.py)，进程组用例见 [清理测试](../tests/test_cli_cleanup.py)。两组夹具都不调用真实 Agent。
+在仓库根目录执行 `python3 -B -W error -m unittest discover -s tests -v`。参见[方向与宿主矩阵](../tests/test_full_matrix_coverage.py)、[配置与执行一致性测试](../tests/test_protocol_config_consistency.py)、[通道与会话测试](../tests/test_protocol_routing.py)和[进程组清理测试](../tests/test_cli_cleanup.py)。这些夹具都不调用真实 Agent。

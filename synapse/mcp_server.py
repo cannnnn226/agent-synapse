@@ -13,7 +13,7 @@ import sys
 import threading
 from typing import Any, BinaryIO, Optional
 
-from . import __version__, acp_client, adapters, bound_session, bus, config as cfg_mod, conversations as conv_mod, integrate, protocol, runtime_info
+from . import __version__, bound_session, bus, capabilities, config as cfg_mod, conversations as conv_mod, integrate, protocol, runtime_info
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 
@@ -27,16 +27,20 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "synapse_config",
-            "description": "查看或更新 ~/.agent-synapse/config.json（支持 show / set-wake / set-app / set-lang / set-acp / reset）。",
+            "description": "查看或更新 ~/.agent-synapse/config.json（支持 show / set / set-wake / set-app / set-terminal / set-lang / set-acp / disable / enable / reset）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["show", "set", "set-wake", "set-app", "set-lang", "set-acp", "reset"]},
-                    "agent": {"type": "string", "description": "agy | codex | zcode | claude | all 或自定义 Agent 名"},
-                    "mode": {"type": "string", "enum": ["auto", "acp", "app", "cli", "notify"]},
+                    "action": {"type": "string", "enum": ["show", "set", "set-wake", "set-app", "set-terminal", "set-lang", "set-acp", "disable", "enable", "reset"]},
+                    "agent": {"type": "string", "description": "agy | codex | zcode | claude | opencode | gemini | cursor | windsurf | all 或自定义 Agent 名"},
+                    "mode": {"type": "string", "enum": ["auto", "acp", "app", "tui", "cli", "notify"]},
                     "app": {"type": "string", "description": "桌面 App 名称"},
+                    "terminal": {"type": "string", "description": "终端 TUI 宿主名称（WezTerm / iTerm2 / Terminal / Ghostty / Wave / Warp）"},
                     "language": {"type": "string", "enum": ["auto", "zh", "en"]},
                     "acpCommand": {"type": "array", "items": {"type": "string"}, "description": "ACP Server 启动命令数组"},
+                    "removeMcp": {"type": "boolean", "default": False, "description": "仅 disable 时有效（布尔值）：是否同时安全移除该宿主中 Synapse 安装且未改动的 agent-synapse MCP，保留其他既有配置"},
+                    "applyMcp": {"type": "boolean", "default": False, "description": "仅 enable 时有效（必须为布尔值）：是否同时向该宿主恢复接入 agent-synapse MCP"},
+                    "confirmLegacyToken": {"type": "string", "description": "仅 disable 且 removeMcp=true 时可选：用户在核对单一可信旧格式预览后显式提供的精确二次确认令牌（legacy-rm-*）"},
                 },
                 "required": ["action"],
             },
@@ -307,8 +311,7 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
     args = arguments or {}
     if name == "synapse_agents":
         return {
-            "adapters": adapters.REGISTRY.describe(),
-            "protocolRuntimes": acp_client.detect_protocol_runtimes(),
+            **capabilities.inventory(),
             "recovery": bus.diagnose_recovery(),
             "runtime": runtime_info.inspect_runtime_health(include_gui=True),
         }
@@ -321,16 +324,67 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
                 str(args["agent"]),
                 mode=args.get("mode"),
                 app_name=args.get("app"),
+                terminal_name=args.get("terminal"),
                 acp_cmd=args.get("acpCommand"),
             )
         if act == "set-wake":
             return cfg_mod.set_wake_mode(str(args["agent"]), str(args["mode"]))
         if act == "set-app":
             return cfg_mod.set_agent_app(str(args["agent"]), str(args["app"]))
+        if act == "set-terminal":
+            return cfg_mod.set_agent_terminal(str(args["agent"]), str(args["terminal"]))
         if act == "set-lang":
             return cfg_mod.set_language(str(args["language"]))
         if act == "set-acp":
             return cfg_mod.set_acp_command(str(args["agent"]), list(args["acpCommand"]))
+        if act == "disable":
+            if "applyMcp" in args:
+                if type(args["applyMcp"]) is not bool or args["applyMcp"] is not False:
+                    raise ValueError("invalid_boolean_param:applyMcp")
+            if "removeMcp" in args and type(args["removeMcp"]) is not bool:
+                raise ValueError("invalid_boolean_param:removeMcp")
+            remove_mcp = args.get("removeMcp", False)
+            raw_agent = args.get("agent")
+            if type(raw_agent) is not str or not raw_agent.strip():
+                raise ValueError("invalid_agent")
+            ag = raw_agent.strip().lower()
+            if ag not in cfg_mod.BUILTIN_AGENT_WAKE_MODES:
+                raise ValueError("invalid_agent")
+            confirm_tok: Optional[str] = None
+            if "confirmLegacyToken" in args:
+                raw_tok = args["confirmLegacyToken"]
+                if type(raw_tok) is not str or not integrate.LEGACY_CONFIRM_TOKEN_RE.fullmatch(raw_tok.strip()):
+                    raise ValueError("invalid_legacy_confirm_token")
+                if not remove_mcp:
+                    raise ValueError("confirm_legacy_requires_remove_mcp")
+                confirm_tok = raw_tok.strip()
+            cfg_out = cfg_mod.set_agent_disabled(ag, True)
+            out_d: dict[str, Any] = {"config": cfg_out, "agent": ag, "disabled": True, "mcpAction": "kept_routing_only"}
+            if remove_mcp:
+                out_d["mcpAction"] = "remove_mcp_only"
+                out_d["integration"] = integrate.remove(host=ag, mcp_only=True, confirm_legacy_token=confirm_tok)
+            return out_d
+        if act == "enable":
+            if "removeMcp" in args:
+                if type(args["removeMcp"]) is not bool or args["removeMcp"] is not False:
+                    raise ValueError("invalid_boolean_param:removeMcp")
+            if "applyMcp" in args and type(args["applyMcp"]) is not bool:
+                raise ValueError("invalid_boolean_param:applyMcp")
+            if "confirmLegacyToken" in args:
+                raise ValueError("invalid_param_for_enable:confirmLegacyToken")
+            apply_mcp = args.get("applyMcp", False)
+            raw_agent = args.get("agent")
+            if type(raw_agent) is not str or not raw_agent.strip():
+                raise ValueError("invalid_agent")
+            ag = raw_agent.strip().lower()
+            if ag not in cfg_mod.BUILTIN_AGENT_WAKE_MODES:
+                raise ValueError("invalid_agent")
+            cfg_out = cfg_mod.set_agent_disabled(ag, False)
+            out_e: dict[str, Any] = {"config": cfg_out, "agent": ag, "disabled": False, "mcpAction": "kept_existing"}
+            if apply_mcp:
+                out_e["mcpAction"] = "apply_mcp_only"
+                out_e["integration"] = integrate.apply(host=ag, mcp_only=True)
+            return out_e
         if act == "reset":
             return cfg_mod.reset_config()
         raise ValueError("invalid_config_action")
@@ -457,7 +511,7 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
     if name == "synapse_wake_retry":
         return bus.wake_retry(str(args["task"]), caller_spec=args.get("from"))
     if name == "synapse_bind_session":
-        ag, sess = protocol.parse_endpoint(str(args["to"]), {"opencode"})
+        ag, sess = protocol.parse_endpoint(str(args["to"]), set(bound_session.BOUND_PROTOCOLS))
         return bound_session.bind_session(
             agent=ag,
             session=sess,
@@ -474,12 +528,12 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
             verify_live=bool(args.get("verifyLive", True)),
         )
     if name == "synapse_unbind_session":
-        ag, sess = protocol.parse_endpoint(str(args["to"]), {"opencode"})
+        ag, sess = protocol.parse_endpoint(str(args["to"]), set(bound_session.BOUND_PROTOCOLS))
         return bound_session.unbind_session(ag, sess)
     if name == "synapse_bound_sessions":
         return {"bindings": bound_session.list_bindings(include_revoked=bool(args.get("includeRevoked", False)))}
     if name == "synapse_bound_recheck":
-        ag, sess = protocol.parse_endpoint(str(args["to"]), {"opencode"})
+        ag, sess = protocol.parse_endpoint(str(args["to"]), set(bound_session.BOUND_PROTOCOLS))
         return bound_session.recheck_bound_delivery(
             agent=ag,
             session=sess,
@@ -487,6 +541,38 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> Any:
             message=str(args["text"]).strip(),
         )
     raise ValueError(f"unknown_tool:{name}")
+
+
+def _safe_tool_error(exc: Exception) -> str:
+    fallback = type(exc).__name__
+    if not isinstance(exc, (ValueError, RuntimeError, PermissionError)):
+        return fallback
+    reason = str(exc)
+    prefix = "route_policy_blocked:"
+    if not reason.startswith(prefix):
+        return reason if re.fullmatch(r"[a-z0-9_:.-]+", reason) else fallback
+
+    # 路由拒绝由总线抛出 ValueError。传输参数来自请求，只回显已知冲突组合。
+    if not isinstance(exc, ValueError):
+        return fallback
+    detail = reason.removeprefix(prefix)
+    if detail in {
+        "agent_disabled",
+        "transport_conflict:configured=acp,requested=cli",
+        "transport_conflict:configured=cli,requested=acp",
+        "transport_conflict:configured=cli,requested=acpx",
+    } or re.fullmatch(r"protocol_run_disallowed_for_mode:(?:app|tui|notify)", detail):
+        return reason
+    if re.fullmatch(
+        r"mode_conflict:configured=(?:acp|app|tui|cli|notify),requested=(?:acp|app|tui|cli|notify)",
+        detail,
+    ):
+        return reason
+    # App 和终端名可由用户自由填写，只返回冲突类别。
+    kind, _, fields = detail.partition(":")
+    if kind in {"app_conflict", "terminal_conflict"} and fields.startswith("configured="):
+        return prefix + kind
+    return fallback
 
 
 def handle_rpc_message(msg: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -532,8 +618,7 @@ def handle_rpc_message(msg: dict[str, Any]) -> Optional[dict[str, Any]]:
                 },
             }
         except Exception as exc:
-            reason = str(exc) if isinstance(exc, (ValueError, RuntimeError, PermissionError)) else ""
-            safe_err = reason if re.fullmatch("[a-z0-9_:.-]+", reason) else type(exc).__name__
+            safe_err = _safe_tool_error(exc)
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -586,7 +671,9 @@ def _write_framed_message(stream: BinaryIO, payload: dict[str, Any], framing: st
 def serve_stdio(stdin: Optional[BinaryIO] = None, stdout: Optional[BinaryIO] = None) -> int:
     in_stream = stdin or sys.stdin.buffer
     out_stream = stdout or sys.stdout.buffer
-    runtime_info.register_mcp_process()
+    from .mcp_runtime import StdioRuntime
+
+    recovery = None
     if not os.environ.get("SYNAPSE_DISABLE_AUTO_RECOVERY"):
         def _startup_recover() -> None:
             try:
@@ -606,7 +693,9 @@ def serve_stdio(stdin: Optional[BinaryIO] = None, stdout: Optional[BinaryIO] = N
             except Exception:
                 pass
 
-        threading.Thread(target=_startup_recover, name="synapse-mcp-recover", daemon=True).start()
+        recovery = threading.Thread(target=_startup_recover, name="synapse-mcp-recover", daemon=True)
+        recovery.start()
+    runtime = StdioRuntime(recovery)
     try:
         while True:
             try:
@@ -620,8 +709,9 @@ def serve_stdio(stdin: Optional[BinaryIO] = None, stdout: Optional[BinaryIO] = N
                 continue
             if msg is None:
                 return 0
-            resp = handle_rpc_message(msg)
-            if resp is not None:
-                _write_framed_message(out_stream, resp, framing)
+            with runtime.lock:
+                resp = runtime.handle(msg)
+                if resp is not None:
+                    _write_framed_message(out_stream, resp, framing)
     finally:
-        runtime_info.unregister_mcp_process()
+        runtime.close()

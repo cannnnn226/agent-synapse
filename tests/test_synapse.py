@@ -728,7 +728,9 @@ for line in sys.stdin:
         from synapse import integrate
 
         fake_home = self.root / "fake-home"
-        # 模拟用户已安装 Antigravity / Codex / Claude / ZCode 且已有其他 MCP 配置与注释
+        # 在隔离 HOME 安装 4 家宿主的本地应用包（绝不靠配置文件残留推断已安装），并铺设既有其他 MCP 与注释
+        for app_name in ("Antigravity.app", "ChatGPT.app", "Claude.app", "ZCode.app"):
+            (fake_home / "Applications" / app_name).mkdir(parents=True, exist_ok=True)
         (fake_home / ".gemini/config").mkdir(parents=True)
         (fake_home / ".gemini/config/mcp_config.json").write_text(
             json.dumps({"mcpServers": {"other-mcp": {"command": "echo"}}}), encoding="utf-8"
@@ -753,13 +755,13 @@ for line in sys.stdin:
         # 第一次一键接入
         res1 = integrate.apply(home=fake_home, command="/usr/local/bin/synapse")
         self.assertEqual(res1["status"]["readyCount"], 4)
-        # 保留原有配置与注释
+        # 保留原有配置与注释，且 R16 仅写 MCP、绝不写回独立 Skill
         codex_toml = (fake_home / ".codex/config.toml").read_text(encoding="utf-8")
         self.assertIn("# user comment", codex_toml)
         self.assertIn("[mcp_servers.other]", codex_toml)
         self.assertIn("[mcp_servers.agent-synapse]", codex_toml)
-        self.assertTrue((fake_home / ".codex/skills/agent-synapse/SKILL.md").is_file())
-        self.assertTrue((fake_home / ".zcode/skills/agent-synapse/SKILL.md").is_file())
+        self.assertFalse((fake_home / ".codex/skills/agent-synapse/SKILL.md").exists())
+        self.assertFalse((fake_home / ".zcode/skills/agent-synapse/SKILL.md").exists())
 
         # 第二次重复执行必须幂等（不重复写 TOML 节）
         _ = integrate.apply(home=fake_home, command="/usr/local/bin/synapse")
@@ -1153,14 +1155,19 @@ for line in sys.stdin:
 
         with tempfile.TemporaryDirectory() as td:
             fake_home = Path(td)
-            (fake_home / ".config" / "opencode").mkdir(parents=True)
-            (fake_home / ".codex").mkdir(parents=True)
+            bin_dir = fake_home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            for cli_name in ("opencode", "codex"):
+                p = bin_dir / cli_name
+                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                p.chmod(0o755)
             st_one = integrate.status(home=fake_home, host="opencode")
             self.assertEqual(len(st_one["hosts"]), 1)
             self.assertEqual(st_one["hosts"][0]["id"], "opencode")
             self.assertEqual(st_one["installedCount"], 1)
             st_all = integrate.status(home=fake_home, host="all")
-            self.assertGreater(len(st_all["hosts"]), 1)
+            self.assertEqual(len(st_all["hosts"]), 2)
+            self.assertEqual(st_all["totalHostsCount"], 2)
 
     def test_prune_protects_not_queued_barrier_interrupted_no_flash_and_notify_failure(self) -> None:
         """覆盖 5 项边界修复：prune 保护 not_queued、Barrier 成员中断不卡死整组、显式 window+no_composer 不盲贴、noFlash 禁止切窗、通知失败不误报 notified。"""

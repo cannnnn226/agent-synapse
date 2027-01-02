@@ -864,19 +864,33 @@ def _send_apple_terminal(task: dict[str, Any], message: str) -> dict[str, Any]:
     return {"ok": True, "driver": "terminal", "detail": "terminal_tab_bg_sent", "paneId": target_tty, "matchReason": match_reason}
 
 
+_PANE_SENDERS = {"wezterm": _send_wezterm, "iterm2": _send_iterm2, "terminal": _send_apple_terminal}
+_UNSUPPORTED_PANES = {"wave", "warp"}
+
+
+def terminal_capabilities() -> dict[str, dict[str, Any]]:
+    """只看后台驱动和所需程序，不启动终端，也不推断具体窗格和会话可写。"""
+    drivers = {}
+    for name in sorted(_PANE_SENDERS.keys() | _UNSUPPORTED_PANES | {"ghostty"}):
+        if name in _PANE_SENDERS:
+            program = _find_wezterm_bin() if name == "wezterm" else "/usr/bin/osascript"
+            reason = "" if program and os.access(program, os.X_OK) else "terminal_bg_unavailable"
+        elif name == "ghostty":
+            reason = "terminal_state_unverifiable"
+        else:
+            reason = "terminal_bg_unsupported_host"
+        drivers[name] = {"supportsBackgroundSend": name in _PANE_SENDERS, "blockedReason": reason}
+    return drivers
+
+
 def background_send_terminal(app_name: str, task: dict[str, Any], message: str) -> dict[str, Any]:
     """统一终端后台定向投递入口（不切窗、不抢焦点、不碰剪贴板）。"""
     driver = normalize_terminal_driver(app_name)
-    if driver == "wezterm":
-        return _send_wezterm(task, message)
-    if driver == "iterm2":
-        return _send_iterm2(task, message)
+    if driver in _PANE_SENDERS:
+        return _PANE_SENDERS[driver](task, message)
     if driver == "ghostty":
         return _send_ghostty(task, message)
-    if driver == "terminal":
-        return _send_apple_terminal(task, message)
-    if driver == "wave":
-        return {"ok": False, "driver": "wave", "detail": "terminal_bg_unsupported_host", "reason": "wave_no_verifiable_pane_api", "safetyBlock": False}
-    if driver == "warp":
-        return {"ok": False, "driver": "warp", "detail": "terminal_bg_unsupported_host", "reason": "warp_no_verifiable_pane_api", "safetyBlock": False}
+    if driver in _UNSUPPORTED_PANES:
+        return {"ok": False, "driver": driver, "detail": "terminal_bg_unsupported_host",
+                "reason": f"{driver}_no_verifiable_pane_api", "safetyBlock": False}
     return {"ok": False, "driver": driver, "detail": "terminal_bg_unsupported_host", "safetyBlock": False}

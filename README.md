@@ -18,9 +18,11 @@
 
 ![任务监控台](docs/images/synapse-tasks.png)
 
-### 权限与守护（一键接入全部宿主 MCP + Skill，全机共享单次授权）
+### 权限与守护（一键接入全部宿主 MCP，全机共享单次授权）
 
-![权限与守护](docs/images/synapse-permissions.png)
+<p align="center">
+  <a href="docs/images/synapse-permissions.png"><img src="docs/images/synapse-permissions.png" width="680" alt="权限与守护" /></a>
+</p>
 
 ---
 
@@ -34,9 +36,15 @@
 6. **原生神经突触控制台（`AgentSynapse.app`）**：
    - **神经突触与路由**：实时交互拓扑画布，自动过滤**仅展示本机已安装的 Agent / App / 终端 / CLI**，支持草稿预览与显式保存（`⌘S`）/ 还原；
    - **任务监控台**：`活跃 / 已归档` 双视图，支持 **按目标会话 / 按源会话 / 按状态 / 时间流** 4 种分组、整会话一键归档/恢复/切到会话、双页签实时搜索、AGY/ZCode 会话标题自动同步、展开/收起状态持久化、窗口尺寸固定与防积压自动清理；
-   - **权限与守护**：一键把 MCP + Skill 接入本机所有已装宿主，实时查看辅助功能 / 屏幕录制权限与守护进程状态。
+   - **权限与守护**：可折叠的宿主桥接平铺面板（仅展示本机实际已安装且 Synapse 支持的宿主，纯本地检测 `.app` 或 CLI 可执行文件、绝不靠残留配置推断已安装也不启动任何外部进程；默认折叠显示精简标题、动态分母 `已接入 x/y` 与右侧「一键接入全部」，展开后按社区热度相对顺序自适应平铺，零宿主时展示清晰空态并禁用批量按钮），**仅以 MCP 作为桥接真源**（单独有效 MCP 即计为已桥接，仅有历史 Skill 视为未桥接），支持逐家独立 **「桥接 / 取消桥接」** 与带精确影响预览的安全撤销（仅撤销 Synapse 确有归属并经确认的 MCP 条目，**不写入、修改或删除任何既有宿主 Skill 副本**，保留用户自建/外部/共享配置、登录态、会话历史与路由设置，严格区分已配置、运行时重载边界与路由禁用，未安装宿主彻底不展示、不占位、零写入），并实时查看辅助功能 / 屏幕录制权限与守护进程状态。
 
 ---
+
+## 如何控制一个 Agent 的收件
+
+在「神经突触与路由」选中 Agent，点「禁用路由」→「保存配置」→「仅禁用路由（保留宿主 MCP）」。此后 Synapse 会拦截发给它的派单和回传。要恢复，点「已禁用」区域的对应名称，再保存。路由状态保存在 `~/.agent-synapse/config.json` 的 `disabledAgents` 中。
+
+「权限与守护」中的 **MCP 已配置** 只表示宿主配置里有工具入口。取消桥接会检查这条配置的归属，保留路由设置。旧版安装需要额外核对时，确认框会列出实际影响。已打开的宿主可能需要重新加载才能更新工具列表。
 
 ## 如何判断是否送达
 
@@ -120,19 +128,27 @@ Antigravity 候投任务若停在 `unsubmitted_residue`，请勿直接重发。�
 git clone https://github.com/cannnnn226/agent-synapse.git
 cd agent-synapse
 
-# 一步完成：编译原生引擎 + 安装 /Applications/AgentSynapse.app + 注册 CLI + 自动接入已装宿主（MCP + Skill）
+# 一步完成：编译原生引擎 + 安装 /Applications/AgentSynapse.app + 注册 CLI + 自动接入已装宿主（仅 MCP）
 bash install.sh --integrate
 ```
 
 > 如果你**只用零权限 CLI / ACP 模式**（不需要桌面控制台 `.app`），只需把 `bin/synapse` 加入 `PATH`，然后执行 `synapse integrate apply` 即可。
 
-`synapse integrate` 会自动探测本机已安装的 **Antigravity / Codex / Claude Code / ZCode / OpenCode / Gemini CLI / Cursor / Windsurf**，以非破坏方式合并写入 MCP 配置并安装独立 Skill（修改前自动生成 `.synapse-bak` 备份）：
+`synapse integrate` 会自动探测本机已安装的 **Antigravity / Codex / Claude Code / ZCode / OpenCode / Gemini CLI / Cursor / Windsurf**，以非破坏方式合并写入 MCP 配置（修改前自动生成 `.synapse-bak` 备份；**仅桥接 MCP，不分发、写入、补齐或删除任何宿主 Skill**，既有历史或自建 Skill 副本 100% 原样保留）：
 
 ```bash
-synapse integrate status   # 查看各宿主接入状态
-synapse integrate apply    # 一键接入（幂等，也可在 App「权限与守护」页点按钮执行）
-synapse integrate remove   # 一键干净移除
+synapse integrate status                                       # 查看各宿主 MCP 桥接、禁用与归属保护状态（区分已配置与运行态重载）
+synapse integrate apply                                        # 一键接入全部已装且启用宿主的 MCP（幂等，自动跳过已禁用的 Agent；兼容 --mcp-only）
+synapse integrate preview-remove --host zcode                  # 预览单宿主撤销受管 MCP 的精确影响（保留其他配置与既有 Skill）
+synapse integrate remove --host zcode                          # 仅安全移除由 Synapse 托管且未改动的 MCP（兼容 --mcp-only）
+synapse integrate preview-legacy --host zcode                  # 预览账本前单一可信旧安装格式的 MCP 移除详情（不泄露环境变量值）
+synapse integrate remove --host zcode --confirm-legacy "$T"    # 经二次确认绑定令牌移除单一可信历史 MCP（重新校验版本与共享状态）
+synapse integrate restore --host zcode                         # 从 .synapse-bak 安全合并恢复宿主配置（保留备份后新增设置与归属）
+synapse config disable --agent zcode --remove-mcp              # 禁用指定 Agent 路由并同时安全移除其托管 MCP
+synapse config enable --agent zcode --apply-mcp                # 重新启用指定 Agent 并恢复接入其 MCP
 ```
+
+> **历史独立 Skill 归档说明**：仓库原 `skill/SKILL.md` 已逐字节原样归档至 [`docs/archive/agent-synapse-skill.md`](docs/archive/agent-synapse-skill.md)（索引、过时示例警示与恢复步骤见 [`docs/archive/README.md`](docs/archive/README.md)），不再作为活跃 Skill 分发或扫描，请勿执行归档中的旧示例。本机任何宿主目录中既有的历史 Skill 副本不会被修改或删除。
 
 ### 2. 授予桌面控制权限（按需）
 
@@ -161,28 +177,27 @@ macOS 会按二进制代码签名记录辅助功能与屏幕录制权限：
 
 ### 第 1 步：把 Agent Synapse 接入你的 Agent（必做，一键完成）
 
-只有先接入，各个 Agent 才会认识 `synapse_*` 工具并知道如何跨 Agent 派单：
-- **图形界面**：打开 `AgentSynapse.app` → 左侧 **「权限与守护」** → 点击 **「一键接入全部」**；
-- **或终端命令**：运行 `synapse integrate apply`（安装时如果跑的是 `bash install.sh --integrate` 则已自动完成）。
-- 接入完成后，**重启一次你正在使用的 Agent** 让 MCP 配置与 Skill 生效（需要控桌面 App / 终端 TUI 的话，顺手在同一页授予辅助功能与屏幕录制权限）。
+只有先接入 MCP，各个 Agent 才会认识 `synapse_*` 工具并知道如何跨 Agent 派单：
+- **图形界面**：打开 `AgentSynapse.app` → 左侧 **「权限与守护」** → 点击 **「一键接入全部」**，或点击「3. 宿主一键接入 (MCP)」折叠行展开已装宿主热度网格，逐家查看 MCP 桥接状态并按需单独 **「桥接 / 取消桥接」**（取消前展示精确影响确认，说明会移除哪个宿主的 Synapse MCP、保留哪些配置及需否重载，仅撤销 Synapse 受管 MCP 并保留用户自定义配置、既有 Skill、路由设置与会话历史）；
+- **或终端命令**：运行 `synapse integrate apply`（全量）、`synapse integrate apply --host <id>`（单宿主）、`synapse integrate preview-remove --host <id>`（只读影响预览）或 `synapse integrate remove --host <id>`（安全撤销单宿主受管 MCP）。
+- 首次接入、取消桥接或更改 MCP 配置后，请在宿主内重载 MCP。旧连接首次升级也需在空闲时重连一次。此后兼容的 Python 工具更新会在空闲时自动生效，保留原连接。在途任务、候选加载失败或协议不兼容时保留现有进程。详见 [常驻 MCP 升级与版本核验](docs/r18-runtime.md)。
 
 ### 第 2 步：在控制台里选好每个 Agent 的通道
 
 打开 `AgentSynapse.app` → **「神经突触与路由」**：
 - 画布会自动扫描并展示你本机已安装的 Agent（未装的不显示）；
 - 点击任意节点，选择它在本机的默认交互/回传方式（`原窗口 App`、`终端 TUI`、`原生 CLI`、`ACP 协议` 或 `仅提醒我`），TUI 模式可直接选择你常用的终端（Wave / Terminal / iTerm2 / Ghostty / WezTerm / Warp）；
-- 平时不用的 Agent 可在右侧卡片点 **「禁用」** 隐藏，保持画布清爽（随时在画布下方一键恢复）；
-- 调完点右下角 **「保存配置（⌘S）」** 立即生效。
+- 平时不用的 Agent 可在右侧卡片点 **「禁用」**（也可对启用中或已禁用的 Agent 单独点 **「移除 MCP」**，不影响其他配置或既有文件）：点击右下角 **「保存配置（⌘S）」** 时，会明确询问 **「禁用并移除托管 MCP」** 或 **「仅禁用路由」**（点取消或「还原」绝不触碰磁盘）；若检测到早于归属账本创建的单一可信 Synapse 旧安装条目，控制台会展示不含环境变量值的移除预览（列出宿主、文件、命令、影响与需重载提醒）并要求第二次明确确认（默认按钮为「取消」），确认时重新校验语法、归属、共享状态与文件版本后仅移除该 MCP；对已被用户修改（含 Codex TOML 结束注释后紧跟自定义键或删块会导致重归属、重复键的情形，均按完整 TOML 结构校验并仅在后续为合法独立表时允许正常撤销）、未知程序、带自定义参数/额外字段、与其他启用宿主共享或已损坏的配置一律只读保护拒绝删除，且 CLI/MCP 接口在任何写入前严格拒绝字符串或非布尔参数（如 `removeMcp="false"`）。全量 `synapse integrate apply` 不会静默复活已禁用的 Agent；重新启用并保存时同样按用户选择决定是否恢复写入 MCP。
 
 ### 第 3 步：在任意 Agent 对话框里用自然语言直接派单（无需背命令）
 
-因为第 1 步已经把 MCP 工具和协作规范装进了各个已装 Agent，你平时只需直接跟当前正在聊的 Agent 说：
+因为第 1 步已经把 17 个 `synapse_*` MCP 工具接入各个已装 Agent（工具描述已内置单向消息、桌面 App 派单等待、同会话回复与协议派单的路由边界与安全提示，无需额外安装独立 Skill），你平时只需直接跟当前正在聊的 Agent 说：
 
-- **单向派单 + 自动唤醒**：*「把这个前端样式修复派给 ZCode 的 xxx 会话去做，做完自动通知我验收」*
+- **派单 + 结果回传**：*「把这个前端样式修复派给 ZCode 的 xxx 会话去做，做完自动通知我验收」*
 - **并行扇出 + 一次汇总（Barrier）**：*「同时派 Codex 跑后端单测、派 Claude Code 审这份 diff 的安全风险，两个都完成后再汇总告诉我」*
-- **免权限 ACP / CLI 委派**：*「用 OpenCode 帮我给这个模块补齐边界单元测试」*
+- **免权限 ACP / CLI 委派**：*「用 OpenCode 帮我给这个模块补充边界单元测试」*
 
-主 Agent 会自动调用 `synapse_*` 工具完成派单与后台零轮询监听；对方做完后，Synapse 会等你键鼠停顿且输入框无草稿时温和唤醒原会话，不会在你打字时抢焦点或覆盖草稿。
+主 Agent 可以调用 `synapse_*` 工具派单和监听。需要回传到原会话时，请明确指定回传通道。只需提醒自己时选 `notify`。
 
 ### 第 4 步：在「任务监控台」随时查看、跳转与归档
 
@@ -320,6 +335,25 @@ synapse confirm "$TASK"
 synapse status "$TASK"
 ```
 
+### 绑定已有的 OpenCode 会话
+
+由可信启动器提供原会话 ID、含端口的回环服务地址、项目 ID 和目录。绑定后通过服务向原会话投递，按消息 ID 和正文核对消息列表、单条消息及收件箱，无需向终端输入。`notify` 仍只发提醒。示例中的变量应替换为实际值，使用发送返回的 `requestId` 复核。
+
+```bash
+synapse bind-session --to "opencode:$SESSION_ID" --server-url "$SERVER_URL" \
+  --project "$PROJECT_ID" --directory "$PROJECT_DIR"
+synapse send --to "opencode:$SESSION_ID" --mode tui --text "$MESSAGE"
+
+# 仅用该次发送返回的 requestId 和原文复查，不发 POST
+synapse bound-recheck --to "opencode:$SESSION_ID" --request "$REQUEST_ID" --text "$MESSAGE"
+
+# 不再需要该绑定时撤销
+synapse unbind-session --to "opencode:$SESSION_ID"
+synapse bound-sessions --all
+```
+
+绑定通道使用 `requestId` 和 `bound-recheck`（MCP 为 `synapse_bound_recheck`）。共用同一 `SYNAPSE_HOME` 的当前版本进程按会话协调登记、撤销和 POST。若撤销或重绑先完成，即使地址相同，旧绑定的待发请求也会返回 `binding_revoked`。若 POST 先获得授权，同会话的变更会等该调用结束，其他会话可独立撤销。超时或断连时可能返回 `unknown`，服务端仍可能处理已收到的请求。撤销不会收回已发消息，仍可只读复查历史请求。
+
 ### 过程文件防积压清理
 
 Synapse 默认在后台滚动清理超过 **14 天** 或超出 **200 条** 的已结束派单及其过程日志，也可手动预览与清理。
@@ -351,9 +385,9 @@ synapse audit-receipts --conversation conv-...             # 纯只读归因历�
 
 ## 安全与隐私
 
-- **100% 本地运行，零遥测**：不连接任何云端中继，不上传任何聊天内容、截图或配置。
+- Synapse 在**本机**管理投递和回执。消息会交给所选 Agent 或服务，系统通知和监控台预览也可能显示部分正文。
 - **最小权限与文件保护**：所有派单记录、本地 Unix Socket 均以 `0600` 权限保存在 `~/.agent-synapse/` 与 `~/Library/Caches/local.agent-synapse/`；`synapse result` 内置记录权限与 SHA-256 防篡改校验。
-- **非破坏式宿主接入**：`synapse integrate apply` 修改宿主配置文件前自动备份 `.synapse-bak`，保留用户原有全部 MCP 与 Skill 配置。
+- **非破坏式仅 MCP 宿主接入**：`synapse integrate apply` 仅管理目标宿主的 `agent-synapse` MCP 条目，修改宿主配置文件前自动备份 `.synapse-bak`，保留用户原有全部其他 MCP 与设置，绝不写入、修改或删除任何既有宿主 Skill。
 
 ## License
 
