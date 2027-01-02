@@ -11,7 +11,7 @@ import subprocess
 import sys
 from typing import Any
 
-from . import __version__, acp_client, adapters, bus, config as cfg_mod, integrate, mcp_server
+from . import __version__, acp_client, adapters, bound_session, bus, config as cfg_mod, conversations as conv_mod, integrate, mcp_server, protocol
 
 
 def _pass_to_gui(gui_args: list[str]) -> int:
@@ -43,6 +43,15 @@ def main(argv: list[str] | None = None) -> Any:
         bus.run_protocol_worker(raw[1])
         return None
 
+    if raw and raw[0] == "_recover":
+        dry_run = "--dry-run" in raw[1:]
+        source = "cli_recover"
+        if "--source" in raw[1:]:
+            idx = raw.index("--source")
+            if idx + 1 < len(raw):
+                source = raw[idx + 1]
+        return bus.recover_tasks(source=source, dry_run=dry_run)
+
     if raw and raw[0] == "mcp":
         sys.exit(mcp_server.serve_stdio())
 
@@ -64,19 +73,64 @@ def main(argv: list[str] | None = None) -> Any:
     p_run.add_argument("--acp-cmd", nargs="+", default=None, help="自定义 ACP Server 命令（如 python3 my_acp.py）")
     p_run.add_argument("--cwd", default=None, help="工作目录")
     p_run.add_argument("--timeout", type=float, default=180.0, help="超时秒数")
-    p_run.add_argument("--wake-mode", default="notify", choices=bus.WAKE_MODES, help="后台异步模式完成后的唤醒方式")
+    p_run.add_argument("--wake-mode", default="auto", choices=bus.WAKE_MODES, help="后台异步模式完成后的唤醒方式（默认 auto 遵循 config.json）")
+    p_run.add_argument("--caller-app", default=None, help="可选：后台回传的发起方桌面 App 或终端名称")
+    p_run.add_argument("--caller-window", default=None, help="可选：后台回传的发起方窗口标题过滤")
+    p_run.add_argument("--caller-pane", default=None, help="可选：后台回传的发起方终端窗格/会话 ID")
+    p_run.add_argument("--caller-tab", default=None, help="可选：后台回传的发起方终端标签 ID")
+    p_run.add_argument("--caller-tty", default=None, help="可选：后台回传的发起方终端 TTY 路径")
     p_run.add_argument("--group", default=None, help="可选：并行汇聚 Barrier 任务组 ID")
     p_run.add_argument("--group-size", type=int, default=None, help="Barrier 组总数")
     p_run.add_argument("--background", action="store_true", help="后台异步执行并在完成后唤醒")
+    p_run.add_argument("--no-flash", action="store_true", help="严格禁止短暂切窗：无法后台完成时直接退避通知")
+    p_run.add_argument("--title", default=None, help="可选：任务监控台展示的简短工作摘要")
 
     p_send = sub.add_parser("send", help="向指定 Agent 会话单向发送消息/通知（不启动监听，复用防误投与草稿护栏）")
+    p_send.add_argument("--from", dest="caller", default=None, help="可选：发起方 <agent>:<session>（用于任务监控台按源会话归属）")
     p_send.add_argument("--to", dest="target", required=True, help="目标 <agent>:<session>")
     p_send.add_argument("--text", default=None, help="消息正文（省略时从 stdin 读取）")
     p_send.add_argument("--mode", default="auto", choices=bus.WAKE_MODES, help="投递方式：auto/app/tui/cli/notify")
     p_send.add_argument("--app", default=None, help="可选：目标桌面 App 或终端名称")
     p_send.add_argument("--window", default=None, help="可选：目标窗口标题过滤")
+    p_send.add_argument("--pane", default=None, help="可选：目标终端窗格/会话 ID（WezTerm pane_id / iTerm2 session_id / Ghostty terminal_id）")
+    p_send.add_argument("--tab", default=None, help="可选：目标终端标签 ID")
+    p_send.add_argument("--tty", default=None, help="可选：目标终端 TTY 路径（如 /dev/ttys003）")
     p_send.add_argument("--min-idle", type=float, default=None, help="可选：键鼠空闲避让阈值（秒）")
     p_send.add_argument("--no-flash", action="store_true", help="严格禁止短暂切窗：若 Electron 拒绝后台输入则直接退避通知")
+    p_send.add_argument("--title", default=None, help="可选：任务监控台展示的简短工作摘要")
+    p_send.add_argument("--conversation", default=None, help="可选：续接已有对话 ID（conv-*）")
+    p_send.add_argument("--reply-to", default=None, help="可选：回复某条具体消息 ID（msg-*）")
+    p_send.add_argument("--new-conversation", action="store_true", help="明确发起一条新的多轮对话")
+    p_send.add_argument("--topic", default=None, help="可选：新对话主题（隐式开启新对话）")
+    p_send.add_argument("--idempotency-key", default=None, help="可选：重试幂等去重键")
+    p_send.add_argument("--no-launch", dest="no_launch_app", action="store_true", help="目标 App 关闭时不自动冷启动")
+    p_send.add_argument("--launch-app-path", default=None, help="可选：冷启动隔离 App 实例路径")
+    p_send.add_argument("--launch-arg", action="append", default=None, help="可选：冷启动隔离实例参数（可重复）")
+    p_send.add_argument("--strict-atomic", action="store_true", help="仅允许原子通道，共享编辑器直接写前退避")
+
+    p_reply = sub.add_parser("reply", help="在同一对话内回复指定消息（自动翻转方向，不另建孤立任务）")
+    p_reply.add_argument("--to-message", required=True, help="被回复的消息 ID（msg-*）")
+    p_reply.add_argument("--from", dest="caller", default="auto", help="实际发送方 <agent>:<session> 或 auto")
+    p_reply.add_argument("--text", default=None, help="回复正文（省略时从 stdin 读取）")
+    p_reply.add_argument("--mode", default="auto", choices=bus.WAKE_MODES, help="投递方式（默认 auto 遵循 config.json）")
+    p_reply.add_argument("--app", default=None, help="可选：目标桌面 App 或终端名称")
+    p_reply.add_argument("--window", default=None, help="可选：目标窗口标题过滤")
+    p_reply.add_argument("--pane", default=None, help="可选：目标终端窗格 ID")
+    p_reply.add_argument("--tab", default=None, help="可选：目标终端标签 ID")
+    p_reply.add_argument("--tty", default=None, help="可选：目标终端 TTY 路径")
+    p_reply.add_argument("--min-idle", type=float, default=None, help="可选：键鼠空闲避让阈值（秒）")
+    p_reply.add_argument("--no-flash", action="store_true", help="严格禁止短暂切窗")
+    p_reply.add_argument("--title", default=None, help="可选：脱敏工作摘要")
+    p_reply.add_argument("--idempotency-key", default=None, help="可选：重试幂等去重键")
+
+    p_convs = sub.add_parser("conversations", help="查看同一对话多轮双向通信列表与时间线")
+    conv_sub = p_convs.add_subparsers(dest="conv_action", required=True)
+    p_clist = conv_sub.add_parser("list", help="列出多轮对话")
+    p_clist.add_argument("--participant", default=None, help="可选：按参与方 <agent>:<session> 过滤并鉴权")
+    p_clist.add_argument("--limit", type=int, default=30)
+    p_cshow = conv_sub.add_parser("show", help="查看指定对话完整时间线")
+    p_cshow.add_argument("conversation_id")
+    p_cshow.add_argument("--participant", default=None, help="可选：校验查看者是否为该对话参与方")
 
     p_prep = sub.add_parser("prepare", help="登记一条跨 Agent（含自调）派单任务")
     p_prep.add_argument("--from", dest="caller", default="auto", help="发起方 <agent>:<session> 或 auto")
@@ -84,6 +138,9 @@ def main(argv: list[str] | None = None) -> Any:
     p_prep.add_argument("--wake-mode", default="auto", choices=bus.WAKE_MODES, help="回传唤醒方式：auto(读配置)/app/cli/notify")
     p_prep.add_argument("--caller-app", default=None, help="发起方可见窗口 App 名（如 Antigravity/ZCode/Terminal）")
     p_prep.add_argument("--caller-window", default=None, help="发起方窗口标题子串")
+    p_prep.add_argument("--caller-pane", default=None, help="可选：发起方终端窗格/会话 ID")
+    p_prep.add_argument("--caller-tab", default=None, help="可选：发起方终端标签 ID")
+    p_prep.add_argument("--caller-tty", default=None, help="可选：发起方终端 TTY 路径")
     p_prep.add_argument("--caller-input-xy", default=None, help="可选：桌面回传唤醒前点击的输入框坐标 x,y")
     p_prep.add_argument("--caller-send-key", default="return", help="桌面回传发送快捷键（默认 return）")
     p_prep.add_argument("--min-idle", type=float, default=None, help="桌面回传前要求的键鼠最小空闲秒数（默认读配置 2.0）")
@@ -92,6 +149,13 @@ def main(argv: list[str] | None = None) -> Any:
     p_prep.add_argument("--group", default=None, help="可选：并行汇聚 Barrier 任务组 ID")
     p_prep.add_argument("--group-size", type=int, default=None, help="并行汇聚任务组总数（需与 --group 同用）")
     p_prep.add_argument("--depth", type=int, default=0, help="当前派单深度（防死循环，最大 2）")
+    p_prep.add_argument("--no-flash", action="store_true", help="严格禁止短暂切窗：无法后台完成时直接退避通知")
+    p_prep.add_argument("--title", default=None, help="可选：任务监控台展示的简短工作摘要")
+    p_prep.add_argument("--conversation", default=None, help="可选：在指定已有对话内发起任务或复验")
+    p_prep.add_argument("--reply-to", default=None, help="可选：关联回复的对话消息 ID（msg-*）")
+    p_prep.add_argument("--new-conversation", action="store_true", help="明确为本任务创建新对话")
+    p_prep.add_argument("--topic", default=None, help="可选：新对话主题")
+    p_prep.add_argument("--return-via", default="auto", choices=bus.RETURN_VIAS, help="结果返回方式：auto(默认无残文路径) | inline(仅原请求直返) | wake(显式向原窗口自动回传)")
 
     p_conf = sub.add_parser("confirm", help="核验已发送消息并启动后台 kqueue 零轮询监听")
     p_conf.add_argument("task")
@@ -107,6 +171,7 @@ def main(argv: list[str] | None = None) -> Any:
     p_res = sub.add_parser("result", help="按回执只读二次校验并提取目标最终回复正文")
     p_res.add_argument("task")
     p_res.add_argument("--from", dest="caller", default=None)
+    p_res.add_argument("--wait", dest="wait_seconds", type=float, default=0.0, help="仅对 returnVia=inline 的原 App 单任务有限等待秒数（0 表示立即检查，最大 600 秒）")
 
     p_retry = sub.add_parser("wake-retry", help="对因忙碌或草稿退避的任务重新尝试唤醒")
     p_retry.add_argument("task")
@@ -172,6 +237,31 @@ def main(argv: list[str] | None = None) -> Any:
     p_prune.add_argument("--archived-only", action="store_true", help="仅清空已归档的历史派单")
     p_prune.add_argument("--dry-run", action="store_true", help="仅预览可清理数量，不实际删除")
 
+    p_bind = sub.add_parser("bind-session", help="登记可信的原 Agent 会话纯后台通道（独立于 Ghostty/Wave/Warp 等外层终端）")
+    p_bind.add_argument("--target", "--to", dest="target", required=True, help="目标会话，如 opencode:<ses_id>")
+    p_bind.add_argument("--server-url", required=True, help="本机回环服务地址，如 http://127.0.0.1:<port>")
+    p_bind.add_argument("--project", required=True, help="原会话所属 projectID")
+    p_bind.add_argument("--directory", required=True, help="原会话所属工作区目录")
+    p_bind.add_argument("--instance", default="", help="可选：服务实例标识")
+    p_bind.add_argument("--workspace", default="", help="可选：工作区名称")
+    p_bind.add_argument("--host", default="", help="可选：外层终端宿主标识（仅审计与归属校验，如 ghostty/wave/warp）")
+    p_bind.add_argument("--tty", default="", help="可选：绑定 TTY")
+    p_bind.add_argument("--pane", default="", help="可选：绑定窗格 ID")
+    p_bind.add_argument("--window", default="", help="可选：绑定窗口标题")
+    p_bind.add_argument("--owner-pid", type=int, default=None, help="可选：会话视图/启动器进程 PID")
+    p_bind.add_argument("--no-verify-live", action="store_true", help="跳过登记时的实时 GET 核验（仅测试用）")
+
+    p_unbind = sub.add_parser("unbind-session", help="撤销已登记的原 Agent 会话纯后台绑定")
+    p_unbind.add_argument("--target", "--to", dest="target", required=True, help="目标会话，如 opencode:<ses_id>")
+
+    p_blist = sub.add_parser("bound-sessions", help="查看已登记的原 Agent 会话绑定列表")
+    p_blist.add_argument("--all", dest="include_revoked", action="store_true", help="包含已撤销的绑定")
+
+    p_brecheck = sub.add_parser("bound-recheck", help="严格只读复查原会话通道历史请求的实收状态（不建库、不发 POST）")
+    p_brecheck.add_argument("--target", "--to", dest="target", required=True, help="目标会话，如 opencode:<ses_id>")
+    p_brecheck.add_argument("--request", required=True, help="原始请求 ID（如 send-...）")
+    p_brecheck.add_argument("--text", default=None, help="原始正文（不传则从 stdin 读取）")
+
     args = parser.parse_args(raw)
     if args.action == "run":
         prompt_text = args.prompt if args.prompt is not None else sys.stdin.read()
@@ -184,21 +274,68 @@ def main(argv: list[str] | None = None) -> Any:
             cwd=args.cwd,
             timeout=args.timeout,
             wake_mode=args.wake_mode,
+            caller_app=args.caller_app,
+            caller_window=args.caller_window,
+            caller_pane=args.caller_pane,
+            caller_tab=args.caller_tab,
+            caller_tty=args.caller_tty,
             group_id=args.group,
             group_size=args.group_size,
             background=args.background,
+            no_flash=args.no_flash,
+            title=args.title,
         )
     if args.action == "send":
         msg_text = args.text if args.text is not None else sys.stdin.read()
         return bus.send_message(
             target_spec=args.target,
             text=msg_text,
+            caller_spec=args.caller,
             mode=args.mode,
             app_name=args.app,
             window_title=args.window,
+            pane_id=args.pane,
+            tab_id=args.tab,
+            tty_name=args.tty,
             min_idle_seconds=args.min_idle,
             no_flash=args.no_flash,
+            title=args.title,
+            conversation_id=args.conversation,
+            reply_to=args.reply_to,
+            new_conversation=args.new_conversation,
+            topic=args.topic,
+            idempotency_key=args.idempotency_key,
+            launch_if_closed=not args.no_launch_app,
+            launch_app_path=args.launch_app_path,
+            launch_args=args.launch_arg,
+            strict_atomic=args.strict_atomic,
         )
+    if args.action == "reply":
+        msg_text = args.text if args.text is not None else sys.stdin.read()
+        return bus.reply_message(
+            message_id=args.to_message,
+            text=msg_text,
+            caller_spec=args.caller,
+            mode=args.mode,
+            app_name=args.app,
+            window_title=args.window,
+            pane_id=args.pane,
+            tab_id=args.tab,
+            tty_name=args.tty,
+            min_idle_seconds=args.min_idle,
+            no_flash=args.no_flash,
+            title=args.title,
+            idempotency_key=args.idempotency_key,
+        )
+    if args.action == "conversations":
+        v_agent = None
+        v_sess = None
+        if args.participant:
+            v_agent, v_sess = protocol.parse_endpoint(args.participant, bus._all_known_agents() | {"cli", "mcp"})
+        if args.conv_action == "list":
+            return {"conversations": conv_mod.list_conversations(viewer_agent=v_agent, viewer_session=v_sess, limit=args.limit)}
+        if args.conv_action == "show":
+            return conv_mod.get_conversation(args.conversation_id, viewer_agent=v_agent, viewer_session=v_sess)
     if args.action == "prepare":
         return bus.prepare(
             caller_spec=args.caller,
@@ -207,6 +344,9 @@ def main(argv: list[str] | None = None) -> Any:
             wake_mode=args.wake_mode,
             caller_app=args.caller_app,
             caller_window=args.caller_window,
+            caller_pane=args.caller_pane,
+            caller_tab=args.caller_tab,
+            caller_tty=args.caller_tty,
             caller_input_xy=args.caller_input_xy,
             caller_send_key=args.caller_send_key,
             min_idle_seconds=args.min_idle,
@@ -215,6 +355,13 @@ def main(argv: list[str] | None = None) -> Any:
             group_id=args.group,
             group_size=args.group_size,
             depth=args.depth,
+            no_flash=args.no_flash,
+            title=args.title,
+            conversation_id=args.conversation,
+            reply_to=args.reply_to,
+            new_conversation=args.new_conversation,
+            topic=args.topic,
+            return_via=args.return_via,
         )
     if args.action == "confirm":
         return bus.confirm(args.task, caller_spec=args.caller, no_launch=args.no_launch)
@@ -223,7 +370,7 @@ def main(argv: list[str] | None = None) -> Any:
     if args.action == "group-status":
         return bus.group_status(args.group)
     if args.action == "result":
-        return bus.result_of(args.task, caller_spec=args.caller)
+        return bus.result_of(args.task, caller_spec=args.caller, wait_seconds=args.wait_seconds)
     if args.action == "wake-retry":
         return bus.wake_retry(args.task)
     if args.action == "cancel":
@@ -272,6 +419,37 @@ def main(argv: list[str] | None = None) -> Any:
             all_completed=args.all_completed,
             archived_only=args.archived_only,
         )
+    if args.action == "bind-session":
+        ag, sess = protocol.parse_endpoint(args.target, {"opencode"})
+        return bound_session.bind_session(
+            agent=ag,
+            session=sess,
+            server_url=args.server_url,
+            project_id=args.project,
+            directory=args.directory,
+            server_instance_id=args.instance,
+            workspace=args.workspace,
+            host=args.host,
+            tty=args.tty,
+            pane=args.pane,
+            window=args.window,
+            owner_pid=args.owner_pid,
+            verify_live=not args.no_verify_live,
+        )
+    if args.action == "unbind-session":
+        ag, sess = protocol.parse_endpoint(args.target, {"opencode"})
+        return bound_session.unbind_session(ag, sess)
+    if args.action == "bound-sessions":
+        return {"bindings": bound_session.list_bindings(include_revoked=args.include_revoked)}
+    if args.action == "bound-recheck":
+        ag, sess = protocol.parse_endpoint(args.target, {"opencode"})
+        body_text = args.text if args.text is not None else sys.stdin.read()
+        return bound_session.recheck_bound_delivery(
+            agent=ag,
+            session=sess,
+            request_id=args.request,
+            message=body_text.strip(),
+        )
     raise ValueError("unknown_action")
 
 
@@ -302,6 +480,7 @@ def _handle_setup(doctor: bool = False, mcp_snippet: bool = False) -> Any:
         "config": cfg,
         "protocolRuntimes": runtimes,
         "desktopBridge": gui_perms,
+        "recovery": bus.diagnose_recovery(),
         "headlessManagement": {
             "cli": "synapse config set --agent <agy|codex|zcode|claude|all> --mode <cli|app|acp|notify> [--app <AppName>]",
             "mcp": "Call MCP tool `synapse_config` (action='set-wake' / 'set-app' / 'set-acp')",
@@ -313,11 +492,11 @@ def _handle_setup(doctor: bool = False, mcp_snippet: bool = False) -> Any:
 
     print("=== Agent Synapse 无界面终端配置向导 ===")
     print(f"配置文件：{cfg_mod.config_path()}（与菜单栏/控制台 App 与 MCP 实时共享）\n")
-    for agent in ("agy", "codex", "zcode", "claude"):
+    for agent in cfg_mod.BUILTIN_AGENT_WAKE_MODES.keys():
         cur_mode = cfg["agentWakeModes"].get(agent, "app")
         cur_app = cfg["agentApps"].get(agent, "")
         supports_cli = agent in cfg_mod.CLI_CAPABLE_AGENTS
-        choices = "app / cli / acp / notify" if supports_cli else "app / notify"
+        choices = "app / tui / cli / acp / notify" if supports_cli else "app / notify"
         raw = input(f"[{agent}] 当前={cur_mode} (App={cur_app}) | 输入新模式 ({choices})，回车保持不变: ").strip().lower()
         if raw:
             cfg = cfg_mod.set_agent_profile(agent, mode=raw)

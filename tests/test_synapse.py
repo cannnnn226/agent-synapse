@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from synapse import adapters, bus, config as cfg_mod, protocol
+from tests._dispatch_fixture import mark_fixture_dispatched
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -114,7 +115,9 @@ class TestAgentSynapse(unittest.TestCase):
         self.env_patch = mock.patch.dict(
             os.environ,
             {
+                "HOME": str(self.root / "fake-home"),
                 "SYNAPSE_HOME": str(self.synapse_home),
+                "SYNAPSE_DISABLE_LAUNCHCTL": "1",
                 "ZCODE_DB_PATH": str(self.zcode_db),
                 "AGY_BRAIN_DIR": str(self.agy_brain),
                 "CODEX_HOME": str(self.codex_home),
@@ -130,13 +133,14 @@ class TestAgentSynapse(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_agy_to_zcode_6state_and_gentle_desktop_wake(self) -> None:
-        """AGY 派单 ZCode：验证 pending → working → stop 6 态演进、桌面温和唤醒与只读 result 验收。"""
+        """AGY 派单 ZCode：验证显式 return_via=wake 下 pending → working → stop 6 态演进、桌面温和唤醒与只读 result 验收。"""
         _init_zcode_db(self.zcode_db, "zc-session-1")
-        prep = bus.prepare("agy:conv-agy-1", "zcode:zc-session-1", "请检查单测并给出结论", caller_window="Antigravity")
+        prep = bus.prepare("agy:conv-agy-1", "zcode:zc-session-1", "请检查单测并给出结论", caller_window="Antigravity", return_via="wake")
         self.assertEqual(prep["resolvedWakeMode"], "app")
 
         full_text = prep["marker"] + "请检查单测并给出结论"
         _zcode_insert_user(self.zcode_db, "zc-session-1", "u1", 1, full_text)
+        mark_fixture_dispatched(prep, "请检查单测并给出结论")
         conf = bus.confirm(prep["task"], caller_spec="agy:conv-agy-1", no_launch=True)
         self.assertEqual(conf["status"], "watching")
 
@@ -200,6 +204,7 @@ class TestAgentSynapse(unittest.TestCase):
         prep = bus.prepare("zcode:zc-caller", "agy:conv-agy-2", "分析接口性能瓶颈", wake_mode="notify")
         full_text = prep["marker"] + "分析接口性能瓶颈"
         _append_jsonl(transcript, {"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": f"<USER_REQUEST>{full_text}</USER_REQUEST>"})
+        mark_fixture_dispatched(prep, "分析接口性能瓶颈")
         bus.confirm(prep["task"], no_launch=True)
 
         _append_jsonl(transcript, {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "tool_calls": [{"name": "read_file"}], "content": ""})
@@ -227,6 +232,7 @@ class TestAgentSynapse(unittest.TestCase):
             "type": "response_item",
             "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prep1["marker"] + "审查鉴权逻辑"}]},
         })
+        mark_fixture_dispatched(prep1, "审查鉴权逻辑")
         bus.confirm(prep1["task"], no_launch=True)
         _append_jsonl(rollout, {"type": "event_msg", "payload": {"type": "task_started"}})
         _append_jsonl(rollout, {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "未发现鉴权越权风险"}})
@@ -240,6 +246,7 @@ class TestAgentSynapse(unittest.TestCase):
         prep2 = bus.prepare(f"codex:{codex_tid}", "claude:claude-s1", "生成边界测试用例")
         self.assertEqual(prep2["resolvedWakeMode"], "codex_queue")
         _append_jsonl(claude_file, {"type": "user", "message": {"role": "user", "content": prep2["marker"] + "生成边界测试用例"}})
+        mark_fixture_dispatched(prep2, "生成边界测试用例")
         bus.confirm(prep2["task"], no_launch=True)
         _append_jsonl(claude_file, {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Read"}], "stop_reason": "tool_use"}})
         _append_jsonl(claude_file, {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "已补充 8 条边界用例"}], "stop_reason": "end_turn"}})
@@ -273,34 +280,38 @@ class TestAgentSynapse(unittest.TestCase):
             bus.prepare("agy:conv-self", "agy:conv-self", "禁止无限递归", depth=bus.MAX_DEPTH)
 
     def test_gentle_wake_defers_on_busy_user_or_draft_and_retries(self) -> None:
-        """用户正在打字或输入框有草稿时，绝不抢焦点/不覆草稿，退避后支持 wake_retry 重试。"""
+        """显式 wake 下缺输入框或输入框有草稿时写前安全退避、绝不跌入前台切窗粘贴，条件恢复后支持 wake_retry 重试。"""
         _init_zcode_db(self.zcode_db, "zc-gentle")
-        prep = bus.prepare("zcode:zc-caller", "zcode:zc-gentle", "温和唤醒测试", caller_window="ZCode")
+        prep = bus.prepare("zcode:zc-caller", "zcode:zc-gentle", "温和唤醒测试", caller_window="ZCode", return_via="wake")
         _zcode_insert_user(self.zcode_db, "zc-gentle", "u1", 1, prep["marker"] + "温和唤醒测试")
+        mark_fixture_dispatched(prep, "温和唤醒测试")
         bus.confirm(prep["task"], no_launch=True)
         _zcode_insert_assistant(self.zcode_db, "zc-gentle", "a1", "u1", 2, text="完成了", completed=True, finish="stop")
 
-        # 场景 1：无 AX 输入框回退到 wait-idle，检测到用户一直在打字 → deferred_busy
-        def run_busy(cmd: list[str], timeout: int = 30):
-            if "bg-send" in cmd:
-                return mock.Mock(returncode=1, stdout=json.dumps({"ok": False, "detail": "no_composer_found"}), stderr="")
-            if "wait-idle" in cmd:
-                return mock.Mock(returncode=1, stdout=json.dumps({"ok": False, "timedOut": True}), stderr="")
-            return mock.Mock(returncode=0, stdout="", stderr="")
+        # 场景 1：无 AX 输入框直接写前退避 → deferred_window_mismatch（绝不跌入 wait-idle / draft-check / focus / paste / key）
+        calls_s1: list[list[str]] = []
+
+        def run_missing_composer(cmd: list[str], timeout: int = 30):
+            calls_s1.append(list(cmd))
+            return mock.Mock(returncode=1, stdout=json.dumps({"ok": False, "detail": "no_composer_found"}), stderr="")
 
         with mock.patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
-             mock.patch.object(adapters, "_run", side_effect=run_busy), \
+             mock.patch.object(adapters, "_run", side_effect=run_missing_composer), \
              mock.patch.object(adapters, "send_macos_notification", return_value=True):
             bus.watch(prep["task"], settle_map=self.fast_settle)
 
-        self.assertEqual(bus.status_of(prep["task"])["status"], "deferred_busy")
+        st1 = bus.status_of(prep["task"])
+        self.assertEqual(st1["status"], "deferred_window_mismatch")
+        self.assertEqual(st1["deliveryState"], "deferred")
+        self.assertEqual(st1["receiptDetail"], "no_composer_found")
+        self.assertEqual([c[1] for c in calls_s1], ["bg-send"])
         # 即使退避，result 依然可读
         self.assertEqual(bus.result_of(prep["task"])["text"], "完成了")
 
         # 场景 2：重试时 bg-send 发现输入框有草稿 → 直接 deferred_draft（绝不覆盖草稿）
         def run_draft(cmd: list[str], timeout: int = 30):
             if "bg-send" in cmd:
-                return mock.Mock(returncode=1, stdout=json.dumps({"ok": False, "detail": "draft_not_empty"}), stderr="")
+                return mock.Mock(returncode=1, stdout=json.dumps({"ok": False, "detail": "preflight_draft_not_empty"}), stderr="")
             return mock.Mock(returncode=0, stdout=json.dumps({"ok": True}), stderr="")
 
         with mock.patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
@@ -309,19 +320,21 @@ class TestAgentSynapse(unittest.TestCase):
             retried = bus.wake_retry(prep["task"])
         self.assertEqual(retried["status"], "deferred_draft")
 
-        # 场景 3：草稿清空后再次重试（模拟终端回退路径）→ 成功 woken
+        # 场景 3：草稿清空且后台通道就绪后再次重试 → 通过经验证的零切窗后台通道成功 woken（绝不调用 focus / paste / key）
+        calls_s3: list[list[str]] = []
+
         def run_ok(cmd: list[str], timeout: int = 30):
+            calls_s3.append(list(cmd))
             if "bg-send" in cmd:
-                return mock.Mock(returncode=1, stdout=json.dumps({"ok": False, "detail": "no_composer_found"}), stderr="")
-            if "draft-check" in cmd:
-                return mock.Mock(returncode=0, stdout=json.dumps({"ok": True, "allEmpty": True}), stderr="")
-            return mock.Mock(returncode=0, stdout=json.dumps({"ok": True}), stderr="")
+                return mock.Mock(returncode=0, stdout=json.dumps({"ok": True, "detail": "ax_press_zero_focus_verified"}), stderr="")
+            raise AssertionError(f"unexpected foreground command: {cmd}")
 
         with mock.patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
              mock.patch.object(adapters, "_run", side_effect=run_ok):
             retried2 = bus.wake_retry(prep["task"])
         self.assertEqual(retried2["status"], "woken")
-        self.assertEqual(retried2["wakeChannel"], "app")
+        self.assertEqual(retried2["wakeChannel"], "app_bg_zero_focus")
+        self.assertEqual([c[1] for c in calls_s3], ["bg-send"])
 
     def test_barrier_fanout_wakes_caller_only_once(self) -> None:
         """并行扇出 Barrier：2 个异构目标都完成后才汇总唤醒发起方一次。"""
@@ -337,6 +350,8 @@ class TestAgentSynapse(unittest.TestCase):
             "type": "response_item",
             "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": p2["marker"] + "后端单测"}]},
         })
+        mark_fixture_dispatched(p1, "前端改造")
+        mark_fixture_dispatched(p2, "后端单测")
         bus.confirm(p1["task"], no_launch=True)
         bus.confirm(p2["task"], no_launch=True)
 
@@ -369,6 +384,7 @@ class TestAgentSynapse(unittest.TestCase):
         _init_zcode_db(self.zcode_db, "zc-stall")
         prep = bus.prepare("agy:lead", "zcode:zc-stall", "需要审批的任务", wake_mode="notify", stall_timeout=0.15)
         _zcode_insert_user(self.zcode_db, "zc-stall", "u1", 1, prep["marker"] + "需要审批的任务")
+        mark_fixture_dispatched(prep, "需要审批的任务")
         bus.confirm(prep["task"], no_launch=True)
 
         seen_msgs: list[str] = []
@@ -403,6 +419,7 @@ class TestAgentSynapse(unittest.TestCase):
         adapters.REGISTRY.register(CursorDummyAdapter())
         try:
             prep = bus.prepare("agy:lead", "cursor_mock:c1", "扩展测试", wake_mode="notify")
+            mark_fixture_dispatched(prep, "扩展测试")
             bus.confirm(prep["task"], no_launch=True)
             with mock.patch.object(adapters, "send_macos_notification", return_value=True):
                 bus.watch(prep["task"], settle_map=self.fast_settle)
@@ -427,9 +444,12 @@ class TestAgentSynapse(unittest.TestCase):
         p_codex = bus.prepare(f"codex:{codex_tid}", "zcode:zc-cfg", "测 codex 默认 app")
         self.assertEqual(p_codex["resolvedWakeMode"], "app")
 
-        # 2) 单次显式 --wake-mode notify 优先级高于 config.json
-        p_override = bus.prepare("agy:c1", "zcode:zc-cfg", "单次覆盖", wake_mode="notify")
-        self.assertEqual(p_override["resolvedWakeMode"], "notify")
+        # 2) 用户已在 config.json 显式配置 agy=cli 时，启动方不得用 --wake-mode notify 覆盖用户配置
+        with self.assertRaisesRegex(ValueError, "route_policy_blocked:mode_conflict"):
+            bus.prepare("agy:c1", "zcode:zc-cfg", "单次覆盖冲突", wake_mode="notify")
+        # 显式传入与用户配置一致的 --wake-mode cli 允许放行
+        p_same = bus.prepare("agy:c1", "zcode:zc-cfg", "与配置一致", wake_mode="cli")
+        self.assertEqual(p_same["resolvedWakeMode"], "cli")
 
         # 3) 全部统一设为 app
         cfg_mod.set_wake_mode("all", "app")
@@ -671,30 +691,37 @@ for line in sys.stdin:
             "minIdleSeconds": 2.0,
             "idleTimeoutSeconds": 10.0,
         }
-        # 1) 未指定精确终端窗口标题时，安全降级为通知，绝不往当前活跃终端标签盲目粘贴
+        # 1) 未知目标会话：即使无窗口标题也必须先拒绝（绝不盲投或聚焦）
         with mock.patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
              mock.patch.object(adapters, "_run", side_effect=fake_run), \
-             mock.patch.object(adapters, "send_macos_notification") as mock_notify:
-            res_safe = adapters.wake_caller(task, "【Synapse 回传】完成")
-        self.assertEqual(res_safe["status"], "notified")
-        self.assertEqual(res_safe["wakeChannel"], "tui_terminal_safe_notify")
+             mock.patch.object(adapters, "send_macos_notification", return_value=True) as mock_notify:
+            res_unknown = adapters.wake_caller(task, "【Synapse 回传】完成")
+        self.assertEqual(res_unknown["status"], "deferred_window_mismatch")
+        self.assertEqual(res_unknown["detail"], "unknown_target_session")
         self.assertTrue(mock_notify.called)
         self.assertEqual(calls, [])
 
-        # 2) 指定了精确终端窗口/标签标题时，温和聚焦该 Wave 窗口并唤醒
+        # 2) 创建真实 claude 会话基线后：无窗口定位安全通知；指定 Wave 窗口但缺少原会话绑定/窗格归属时，默认模式亦禁止前台 focus/paste/key
+        claude_jsonl = self.claude_projects / "proj-tui" / "claude-tui-1.jsonl"
+        claude_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        claude_jsonl.write_text(json.dumps({"type": "user", "sessionId": "claude-tui-1", "message": {"role": "user", "content": "hi"}}) + "\n", encoding="utf-8")
+
+        with mock.patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
+             mock.patch.object(adapters, "_run", side_effect=fake_run), \
+             mock.patch.object(adapters, "send_macos_notification", return_value=True):
+            res_safe = adapters.wake_caller(task, "【Synapse 回传】完成")
+        self.assertEqual(res_safe["status"], "notified")
+        self.assertEqual(res_safe["wakeChannel"], "tui_terminal_safe_notify")
+        self.assertEqual(calls, [])
+
         task["callerWindow"] = "Wave Terminal - T2"
         with mock.patch.object(adapters, "find_gui_bin", return_value="/fake/synapse-gui"), \
-             mock.patch.object(adapters, "_run", side_effect=fake_run):
+             mock.patch.object(adapters, "_run", side_effect=fake_run), \
+             mock.patch.object(adapters, "send_macos_notification", return_value=True):
             res = adapters.wake_caller(task, "【Synapse 回传】完成")
-
-        self.assertEqual(res["status"], "woken")
-        self.assertEqual(res["wakeChannel"], "tui_terminal")
-        self.assertEqual(res["app"], "Wave")
-        subcmds = [c[1] for c in calls]
-        self.assertNotIn("bg-send", subcmds)  # 终端 TUI 不走桌面 App 的 bg-send
-        self.assertIn("focus", subcmds)
-        focus_cmd = next(c for c in calls if c[1] == "focus")
-        self.assertIn("Wave", focus_cmd)
+        self.assertEqual(res["status"], "deferred_window_mismatch")
+        self.assertEqual(res["detail"], "terminal_bg_unsupported_host")
+        self.assertEqual(calls, [])
 
     def test_host_auto_integration_mcp_and_skill_roundtrip(self) -> None:
         """验证开源零门槛宿主一键接入：非破坏性写入 4 家宿主 MCP + 独立 Skill，且支持幂等与干净移除。"""
@@ -853,7 +880,7 @@ for line in sys.stdin:
             "callerSession": "conv-lead-1",
             "targetAgent": "codex",
             "targetSession": "codex-1",
-            "status": "deferred_window_mismatch",
+            "status": "deferred_window_mismatch", "detail": "window_title_not_matched",
             "wakeMode": "app",
             "resolvedWakeMode": "app",
             "callerApp": "Antigravity",
@@ -892,7 +919,7 @@ for line in sys.stdin:
         gdata = {
             "groupId": gid,
             "groupSize": 2,
-            "woken": True,
+            "woken": True, "caller": "agy:conv-lead",
             "tasks": {
                 t1: {"target": "zcode:sess_1", "status": "done", "event": "stop", "replySequence": 1},
                 t2: {"target": "codex:thread_2", "status": "done", "event": "stop", "replySequence": 1},
@@ -928,6 +955,8 @@ for line in sys.stdin:
         tf.write_text(json.dumps(rec), encoding="utf-8")
         os.chmod(tf, 0o600)
 
+        (bus.dispatches_root() / t1).mkdir(mode=0o700)
+        bus.save_task(dict(rec, task=t1, targetAgent="zcode", targetSession="sess_1"), "barrier_waiting")
         sent_messages: list[str] = []
 
         def fake_wake(task_obj, msg: str):
@@ -944,14 +973,14 @@ for line in sys.stdin:
         self.assertIn(t2[:8], sent_messages[0])
 
     def test_synapse_send_one_way_delivery_via_mcp(self) -> None:
-        """验证 MCP synapse_send 单向发送工具：直接复用安全投递闸门，不创建多余派单监听目录。"""
+        """验证 MCP synapse_send 单向发送工具：复用安全投递闸门，写入轻量消息记录供监控台统计，但不混入 32 位 hex 派单监听列表。"""
         from unittest.mock import patch
         from synapse import mcp_server
 
         with patch.object(adapters, "wake_caller", return_value={"status": "woken", "wakeChannel": "app_gentle_flash"}) as mock_wake:
             res = mcp_server.dispatch_tool(
                 "synapse_send",
-                {"to": "agy:conv-target-1", "text": "Evaluation report ready", "mode": "app", "window": "Demo"},
+                {"from": "codex:019f0001-0000-7000-8000-000000000d53", "to": "agy:conv-target-1", "text": "Evaluation report ready", "mode": "app", "window": "Demo"},
             )
         self.assertEqual(res["status"], "woken")
         self.assertEqual(res["to"], "agy:conv-target-1")
@@ -960,6 +989,34 @@ for line in sys.stdin:
         called_task, called_msg = mock_wake.call_args[0]
         self.assertEqual(called_task["callerWindow"], "Demo")
         self.assertEqual(called_msg, "Evaluation report ready")
+
+        # 验证已写入轻量 send-* 记录，显式 from 正确归属，供监控台更新「最近交互」与消息计数，且不混入 bus.list_tasks()
+        send_dirs = [p for p in bus.dispatches_root().iterdir() if p.is_dir() and p.name.startswith("send-")]
+        self.assertEqual(len(send_dirs), 1)
+        srec = json.loads((send_dirs[0] / "task.json").read_text(encoding="utf-8"))
+        self.assertEqual(srec["mode"], "send")
+        self.assertEqual(srec["callerAgent"], "codex")
+        self.assertEqual(srec["callerSession"], "019f0001-0000-7000-8000-000000000d53")
+        self.assertEqual(srec["targetAgent"], "agy")
+        self.assertEqual(srec["targetSession"], "conv-target-1")
+        self.assertEqual(srec["prompt"], "Evaluation report ready")
+        self.assertEqual(bus.list_tasks(), [])
+
+        # 验证 prepare + send（正文以已有派单 [synapse:<32hex>] 开头）不额外写 send-* 造成双计
+        fake_tid = "f" * 32
+        fdir = bus.dispatches_root() / fake_tid
+        fdir.mkdir(mode=0o700, exist_ok=True)
+        (fdir / "task.json").write_text(json.dumps({"task": fake_tid, "status": "prepared"}), encoding="utf-8")
+        with patch.object(adapters, "wake_caller", return_value={"status": "woken", "wakeChannel": "app_gentle_flash"}):
+            mcp_server.dispatch_tool(
+                "synapse_send",
+                {"from": "codex:019f0001-test", "to": "agy:conv-target-1", "text": f"[synapse:{fake_tid}]\n\nTask body", "mode": "app"},
+            )
+        send_dirs_after = [p for p in bus.dispatches_root().iterdir() if p.is_dir() and p.name.startswith("send-")]
+        self.assertEqual(len(send_dirs_after), 1)
+
+        pruned = bus.prune_old_records(all_completed=True, dry_run=False)
+        self.assertEqual(pruned["removedDispatches"], 1)
 
     def test_short_task_prefix_and_barrier_sibling_finalization(self) -> None:
         """验证 8 位短 ID 读取/重试、Barrier 组重试后成员收口可归档、清理旧 issue，以及 prune 保护未完成重试组。"""
@@ -975,7 +1032,7 @@ for line in sys.stdin:
         gdata = {
             "groupId": gid,
             "groupSize": 2,
-            "woken": True,
+            "woken": True, "caller": "agy:conv-lead",
             "tasks": {
                 t1: {"target": "zcode:sess_1", "status": "done", "event": "stop", "replySequence": 1},
                 t2: {"target": "codex:thread_2", "status": "done", "event": "stop", "replySequence": 1},
@@ -1002,8 +1059,8 @@ for line in sys.stdin:
                 "protocol": "agent-synapse-v1",
                 "callerAgent": "agy",
                 "callerSession": "conv-lead",
-                "targetAgent": "codex",
-                "targetSession": "thread-x",
+                "targetAgent": "zcode" if tid == t1 else "codex",
+                "targetSession": "sess_1" if tid == t1 else "thread_2",
                 "groupId": gid,
                 "groupSize": 2,
                 "status": st,
@@ -1030,7 +1087,7 @@ for line in sys.stdin:
         self.assertEqual(prune_preview["removedGroups"], 0)
 
         # 3) 用 8 位短 ID 重试 t2 成功后：t2 清除旧 issue，t1 从 barrier_waiting 收口为 done 且可归档
-        with patch.object(adapters, "wake_caller", return_value={"status": "woken", "wakeChannel": "app"}):
+        with patch.object(adapters, "wake_caller", return_value={"status": "woken", "wakeChannel": "app", "receiptVerified": True, "deliveryState": "delivered_verified"}):
             retried = bus.wake_retry(t2[:8])
         self.assertEqual(retried["status"], "woken")
         self.assertIsNone(retried.get("issue"))
@@ -1136,7 +1193,7 @@ for line in sys.stdin:
         (gdir / "group.json").write_text(json.dumps({
             "groupId": gid,
             "groupSize": 2,
-            "woken": False,
+            "woken": False, "caller": "agy:lead",
             "tasks": {
                 a_id: {"target": "zcode:s1", "status": "done", "event": "stop", "replySequence": 1},
                 b_id: {"target": "codex:t2", "status": "working", "event": None},
@@ -1149,12 +1206,12 @@ for line in sys.stdin:
             tf = d / "task.json"
             tf.write_text(json.dumps({
                 "task": tid, "protocol": "agent-synapse-v1", "callerAgent": "agy", "callerSession": "lead",
-                "targetAgent": "codex", "targetSession": "t2", "groupId": gid, "groupSize": 2,
+                "targetAgent": "zcode" if tid == a_id else "codex", "targetSession": "s1" if tid == a_id else "t2", "groupId": gid, "groupSize": 2,
                 "status": st, "wakeMode": "notify", "resolvedWakeMode": "notify", "binding": {"anchor": 0},
                 "updatedAt": int(time.time()),
             }), encoding="utf-8")
             os.chmod(tf, 0o600)
-        with patch.object(adapters, "wake_caller", return_value={"status": "woken", "wakeChannel": "notify"}) as mw:
+        with patch.object(adapters, "wake_caller", return_value={"status": "notified", "wakeChannel": "notify"}) as mw:
             b_rec = bus.load_task(b_id)
             b_rec["event"] = "interrupted"
             bus._record_barrier_member_and_maybe_wake(b_rec, member_status="interrupted")
@@ -1180,6 +1237,9 @@ for line in sys.stdin:
         self.assertNotIn("--allow-flash", calls[0])
 
         # 4) 系统通知失败时绝不误报 notified
+        cl1_jsonl = self.claude_projects / "proj-nf" / "cl-1.jsonl"
+        cl1_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        cl1_jsonl.write_text(json.dumps({"type": "user", "sessionId": "cl-1", "message": {"role": "user", "content": "hi"}}) + "\n", encoding="utf-8")
         t_tui = {
             "task": "send-tui123456", "callerAgent": "claude", "callerSession": "cl-1",
             "targetAgent": "claude", "targetSession": "cl-1", "wakeMode": "tui", "resolvedWakeMode": "tui",

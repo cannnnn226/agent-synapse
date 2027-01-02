@@ -4,19 +4,42 @@
 
 ## 选择执行通道
 
+命令行的 `synapse run` 和 MCP 的 `synapse_run` 共用同一条路由。用户配置生效时，建单和执行前各检查一次。`auto` 使用执行前核准的目标方式，显式参数与当前配置冲突则拒绝启动。任务中的 `requestedTransport` 保存原始请求，`transport` 记录实际选择的通道。
+
 | `--transport` | 选择方式 |
 | --- | --- |
-| `auto` | 先取单次指定、已配置或内置的 ACP 命令。新任务依次尝试选择可用的 acpx 和原生 CLI。选中后执行失败就返回错误。 |
+| `auto` | 配置为 `cli` 时只运行原生 CLI。配置为 `acp` 时按单次指定、配置、内置命令的顺序选择 ACP。缺少命令的**新任务**可以用受支持且已安装的 acpx。两种配置之间不自动切换。 |
 | `acp` | 只启动解析出的 ACP 命令。缺少命令时报 `missing_acp_command`。 |
 | `cli` | 直接运行原生 CLI，即使本机已装 acpx。 |
 | `acpx` | 只用 acpx。缺少程序或目标不支持时分别报 `missing_acpx` 和 `unsupported_acpx_agent`。 |
 
-自定义服务可以用独立名称注册，保留已有目标的默认配置。命令会在本机执行，只配置可信的程序。
+没有启用路由约束时，`auto` 保留原有探测顺序，优先选择 ACP 命令，再为新任务选择可用的 acpx 或原生 CLI。选中的程序执行失败就返回错误，不尝试第二个程序。
+
+### 注册独立的 ACP 服务
+
+给自定义服务起一个独立名称。命令会在本机执行，只配置可信的程序。
 
 ```sh
 synapse config set-acp --agent example --cmd "$HOME/bin/example-acp"
 printf '%s\n' '请概括给定文本。' | synapse run --to example --transport acp
 ```
+
+注册后，`--transport auto` 和 `--transport acp` 都能使用这条命令。MCP 对应 `synapse_config` 的 `set-acp` 操作和 `synapse_run`。策略按以下顺序生效。
+
+1. `disabledAgents` 中的目标一律拒绝执行。
+2. 独立名称先遵守 `agentWakeModes` 中的单项设置，再遵守 `defaultWakeMode`。两项均未指定或为 `auto` 时，才从有效的 `acpCommands` 推断 `acp`。注册命令不会覆盖内置 Agent 的默认方式。
+3. 用 `synapse config set --agent example --mode notify` 阻止协议执行。重新注册命令仍保留限制。用 `--mode auto` 解除该单项设置，恢复按全局策略和命令选择。
+
+### 为 Gemini 选择新任务的执行方式
+
+```sh
+synapse config set --agent gemini --mode cli
+synapse run --to gemini --transport auto --prompt "概括项目结构"
+```
+
+MCP 调用 `synapse_config` 时可传 `{"action":"set","agent":"gemini","mode":"cli"}`。此时新任务只用 `gemini -p`。切到 `acp` 后，`auto` 按 ACP 策略执行。指定 `gemini:<session>` 在 CLI 模式下会返回 `session_resume_unsupported`。向 Gemini 原会话 `send`、`reply` 或回传时，缺少可靠绑定会返回 `cli_session_binding_unsupported`，不会新建会话、改走 ACP 或发送通知。
+
+在 `synapse agents` 和 `synapse_agents` 的 `protocolRuntimes.agents` 中，`supportsCliRun` 表示支持用 CLI 发起新任务，`supportsCliWake` 表示支持 CLI 原会话回传。分别查看 `cliBinary` 和 `recommendedTransport` 以确认本机程序和当前策略建议。路由禁止协议执行或选定协议缺少可用程序时，推荐值为 `null`。策略拒绝原因见 `protocolRunBlockedReason`。自定义 ACP 命令的可执行性由启动结果确认。
 
 ## 会话归属与失败处理
 

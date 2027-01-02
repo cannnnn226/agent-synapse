@@ -55,12 +55,16 @@ def parse_endpoint(spec: str, allowed_agents: set[str]) -> tuple[str, str]:
 
 
 def detect_caller_endpoint(allowed_agents: set[str]) -> Optional[tuple[str, str]]:
-    """根据当前宿主环境自动识别发起方端点。"""
+    """根据当前宿主环境自动识别发起方端点（覆盖全量 8 家内置 Agent）。"""
     env_pairs = (
         ("CODEX_THREAD_ID", "codex"),
         ("ANTIGRAVITY_CONVERSATION_ID", "agy"),
         ("ZCODE_SESSION_ID", "zcode"),
         ("CLAUDE_SESSION_ID", "claude"),
+        ("OPENCODE_SESSION_ID", "opencode"),
+        ("GEMINI_SESSION_ID", "gemini"),
+        ("CURSOR_SESSION_ID", "cursor"),
+        ("WINDSURF_SESSION_ID", "windsurf"),
     )
     for env_key, agent in env_pairs:
         val = os.environ.get(env_key)
@@ -106,63 +110,103 @@ def await_terminal(
     on_working: Optional[Callable[[], None]] = None,
     settle_map: Optional[dict[str, float]] = None,
     stall_timeout: Optional[float] = None,
-) -> Observation:
-    """用 macOS kqueue 零轮询监听目标文件变化，支持开工实证、终态稳定复核与卡住超时告警。"""
+    on_waiting_target: Optional[Callable[[str], None]] = None,
+    max_wait: Optional[float] = None,
+    stop_check: Optional[Callable[[], bool]] = None,
+) -> Optional[Observation]:
+    """用 macOS kqueue 零轮询监听目标文件变化，支持开工实证、目标未就绪等待、终态稳定复核、卡住超时告警与有限等待超时。"""
     settle = settle_map or SETTLE
     handles: dict[Path, int] = {}
     candidate: Optional[Observation] = None
     deadline: Optional[float] = None
     working_reported = False
+    waiting_reported: Optional[str] = None
     last_activity = time.monotonic()
     last_signature: Optional[tuple[str, int]] = None
+    wait_deadline = (time.monotonic() + max(0.0, float(max_wait))) if max_wait is not None else None
 
     with closing(select.kqueue()) as kq:
         try:
             while True:
-                _attach_vnode(kq, handles, watch_paths_fn())
+                if stop_check is not None and stop_check():
+                    return None
+
+                watch_paths = watch_paths_fn()
+                _attach_vnode(kq, handles, watch_paths)
                 obs = observe_fn()
                 sig = (obs.kind, obs.sequence)
                 if sig != last_signature:
                     last_signature = sig
                     last_activity = time.monotonic()
 
-                if on_ready is not None:
-                    on_ready()
-                    on_ready = None
-
-                if obs.kind == "working" and not working_reported:
-                    working_reported = True
-                    if on_working is not None:
-                        on_working()
-
-                if obs.is_terminal:
-                    if candidate is None or (candidate.kind, candidate.sequence) != (obs.kind, obs.sequence):
-                        candidate = obs
-                        deadline = time.monotonic() + settle.get(obs.kind, 3.0)
-                    else:
-                        candidate = obs
-                else:
+                if obs.kind == "waiting_target":
                     candidate = None
                     deadline = None
+                    last_activity = time.monotonic()
+                    reason = obs.text or "target_not_ready"
+                    if waiting_reported != reason:
+                        waiting_reported = reason
+                        if on_waiting_target is not None:
+                            on_waiting_target(reason)
+                else:
+                    if waiting_reported is not None:
+                        waiting_reported = None
+                        if on_ready is not None:
+                            on_ready()
+                            on_ready = None
+                    elif on_ready is not None:
+                        on_ready()
+                        on_ready = None
+
+                    if obs.kind == "working" and not working_reported:
+                        working_reported = True
+                        if on_working is not None:
+                            on_working()
+
+                    if obs.is_terminal:
+                        if candidate is None or (candidate.kind, candidate.sequence) != (obs.kind, obs.sequence):
+                            candidate = obs
+                            deadline = time.monotonic() + settle.get(obs.kind, 3.0)
+                        else:
+                            candidate = obs
+                    else:
+                        candidate = None
+                        deadline = None
 
                 now = time.monotonic()
                 if candidate is not None and deadline is not None and now >= deadline:
                     return candidate
 
-                if stall_timeout is not None and stall_timeout > 0 and candidate is None:
+                if stall_timeout is not None and stall_timeout > 0 and candidate is None and obs.kind != "waiting_target":
                     if now - last_activity >= stall_timeout:
                         return Observation(kind="needs_input", sequence=obs.sequence, text="")
+
+                if wait_deadline is not None and now >= wait_deadline:
+                    return None
 
                 timeouts: list[float] = []
                 if candidate is not None and deadline is not None:
                     timeouts.append(max(0.0, deadline - now))
-                if stall_timeout is not None and stall_timeout > 0 and candidate is None:
+                if stall_timeout is not None and stall_timeout > 0 and candidate is None and obs.kind != "waiting_target":
                     timeouts.append(max(0.0, (last_activity + stall_timeout) - now))
+                if wait_deadline is not None:
+                    timeouts.append(max(0.0, wait_deadline - now))
+                if stop_check is not None:
+                    timeouts.append(0.2)
+                # 目标存储尚未就绪或部分监听路径尚未创建时，使用有界等待兜底，避免 kqueue 永久阻塞
+                if obs.kind == "waiting_target" or not handles or any(p not in handles for p in watch_paths):
+                    timeouts.append(0.25)
                 wait_timeout = min(timeouts) if timeouts else None
 
                 if kq.control(None, 8, wait_timeout):
                     last_activity = time.monotonic()
-                    time.sleep(0.15)
+                    if stop_check is not None and stop_check():
+                        return None
+                    debounce = 0.15
+                    if wait_deadline is not None:
+                        debounce = min(debounce, max(0.0, wait_deadline - time.monotonic()))
+                    if debounce > 0:
+                        time.sleep(debounce)
         finally:
             for fd in handles.values():
                 os.close(fd)

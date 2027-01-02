@@ -15,6 +15,176 @@ from unittest import mock
 from synapse import acp_client as client, bus, cli, mcp_server
 
 
+class TestProtocolDispatchRouting(unittest.TestCase):
+    """从公开入口跑到执行器边界，记录实际 argv，禁止碰真实 Agent 或系统通知。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.bins = {name: f"/fixture/{name}" for name in (*client.BUILTIN_CLI_BINARIES, "acpx")}
+        self.native = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "native", ""))
+        self.acp = mock.Mock(return_value=client.ProtocolRunResult(True, "acp", "protocol"))
+        for patch in (
+            mock.patch.dict(os.environ, HOME=tmp.name, SYNAPSE_HOME=tmp.name,
+                            SYNAPSE_DISABLE_LAUNCHCTL="1", SYNAPSE_DISABLE_AUTO_RECOVERY="1",
+                            SYNAPSE_NOTIFICATION_SINK=str(self.home / "notifications")),
+            mock.patch.object(client, "which_agent", side_effect=self.bins.get),
+            mock.patch.object(client, "_snapshot_latest_session", return_value=set()),
+            mock.patch.object(client, "_run_cli_command", self.native),
+            mock.patch.object(client, "run_acp_stdio", self.acp),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def configure(self, agent, mode, **extra):
+        (self.home / "config.json").write_text(json.dumps({"agentWakeModes": {agent: mode}, **extra}))
+
+    def mcp(self, target, **options):
+        args = {"to": target, "prompt": "check", "from": "mcp:test", "cwd": str(self.home), **options}
+        response = mcp_server.handle_rpc_message({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "synapse_run", "arguments": args},
+        })["result"]
+        self.assertFalse(response["isError"], response)
+        return json.loads(response["content"][0]["text"])
+
+    def test_auto_uses_configured_native_cli_even_with_acp_and_acpx(self):
+        for target in ("gemini", "opencode", "codex", "claude", "agy"):
+            with self.subTest(target=target):
+                self.configure(target, "cli")
+                self.native.reset_mock()
+                self.acp.reset_mock()
+                out = self.mcp(target)
+                self.assertEqual((out["status"], out["transport"], out["text"]), ("done", "cli", "native"))
+                self.assertEqual(bus.load_task(out["task"])["requestedTransport"], "auto")
+                self.native.assert_called_once()
+                self.assertEqual(self.native.call_args.args[0][0], self.bins[target])
+                self.acp.assert_not_called()
+
+        self.configure("gemini", "cli", acpCommands={"gemini": ["configured-acp"]})
+        self.native.reset_mock()
+        out = cli.main(["run", "--to", "gemini", "--from", "cli:test", "--transport", "auto",
+                        "--prompt", "check", "--cwd", str(self.home), "--acp-cmd", "once-acp"])
+        self.assertEqual(out["transport"], "cli")
+        self.assertEqual(self.native.call_args.args[0], [self.bins["gemini"], "-p", "check"])
+        self.acp.assert_not_called()
+
+    def test_auto_acp_never_falls_back_to_native_cli(self):
+        self.configure("codex", "acp")
+        # 控制台把 acpx 计入 ACP 能力。只有自动新任务允许选择它。
+        self.assertEqual(self.mcp("codex")["transport"], "acpx")
+        self.assertEqual(self.native.call_args.args[0], [self.bins["acpx"], "codex", "exec", "check"])
+        self.native.reset_mock()
+        self.assertEqual(self.mcp("codex", transport="acp")["issue"], "missing_acp_command")
+        self.assertEqual(self.mcp("codex:original")["status"], "error")
+        del self.bins["acpx"]
+        out = self.mcp("codex")
+        self.assertEqual((out["status"], out.get("issue")), ("error", "missing_acp_command"))
+        self.native.assert_not_called()
+        self.acp.assert_not_called()
+
+    def test_explicit_transport_and_unconfigured_auto_keep_their_meanings(self):
+        self.assertEqual(self.mcp("gemini")["transport"], "acp")
+        self.assertEqual(self.acp.call_args.args[0], [self.bins["gemini"], "--acp"])
+        self.configure("opencode", "acp", acpCommands={"opencode": ["custom-acp"]})
+        self.assertEqual(self.mcp("opencode")["transport"], "acp")
+        self.assertEqual(self.acp.call_args.args[0], ["custom-acp"])
+        self.assertEqual(self.mcp("opencode", transport="acpx")["transport"], "acpx")
+        self.assertEqual(self.native.call_args.args[0], [self.bins["acpx"], "opencode", "exec", "check"])
+        self.configure("opencode", "cli")
+        with self.assertRaisesRegex(ValueError, "transport_conflict"):
+            cli.main(["run", "--to", "opencode", "--from", "cli:test", "--prompt", "check",
+                      "--transport", "acp", "--cwd", str(self.home)])
+        self.assertEqual(self.acp.call_count, 2)
+        self.native.assert_called_once()
+
+    def test_gemini_builtin_acp_cannot_reach_an_existing_session(self):
+        sid = "a1b2c3d4-e5f6-4890-abcd-ef1234567890"
+        target = "gemini:" + sid
+        with mock.patch.object(subprocess, "Popen") as spawn:
+            for configured, transport, background in product((False, True), ("acp", "auto"), (False, True)):
+                if configured:
+                    self.configure("gemini", "acp")
+                with self.subTest(configured=configured, transport=transport, background=background):
+                    args = ["run", "--to", target, "--from", "cli:test", "--prompt", "check",
+                            "--transport", transport, "--cwd", str(self.home)]
+                    if background:
+                        args.append("--background")
+                    for out in (cli.main(args), self.mcp(target, transport=transport, background=background)):
+                        self.assertEqual(out["status"], "error")
+                        self.assertEqual(out["issue"], "session_resume_unsupported")
+                        self.assertEqual(out["targetSession"], sid)
+                        self.assertEqual(out["deliveryState"], "rejected")
+                        self.assertIs(out["receiptVerified"], False)
+                        self.assertIs(out["submitObserved"], False)
+                        self.assertIs(out["autoResendAllowed"], False)
+                        self.assertNotIn("task", out)
+            # 显式重填同一内置命令也无法绑定另一个进程。
+            self.configure("gemini", "acp", acpCommands={"gemini": ["gemini", "--acp"]})
+            self.assertEqual(self.mcp(target)["issue"], "session_resume_unsupported")
+            self.assertEqual(self.mcp(target, acpCommand=[self.bins["gemini"], "--acp"])["issue"],
+                             "session_resume_unsupported")
+            self.assertEqual(self.mcp(target, background=True, group="peers", groupSize=2)["issue"],
+                             "session_resume_unsupported")
+            self.assertFalse(bus.groups_root().exists())
+            self.assertFalse(bus.list_tasks())
+            self.assertFalse((self.home / "notifications").exists())
+            spawn.assert_not_called()
+            self.native.assert_not_called()
+            self.acp.assert_not_called()
+
+    def test_gemini_background_rechecks_removed_custom_command(self):
+        for group in ({}, {"group": "peers", "groupSize": 2}):
+            with self.subTest(group=group), mock.patch.object(subprocess, "Popen") as spawn:
+                self.configure("gemini", "acp", acpCommands={"gemini": ["custom-acp"]})
+                pending = self.mcp("gemini:existing", background=True, **group)
+                self.configure("gemini", "acp")
+                key = pending["task"]
+                cli.main(["_run_protocol", key])
+                record = bus.status_of(key)
+                self.assertEqual(record["issue"], "session_resume_unsupported")
+                self.assertNotIn("executionCompletedAt", record)
+                self.assertNotIn("binding", record)
+                self.assertIs(record["autoResendAllowed"], False)
+                self.assertIs(record["recovery"]["canAutoRecover"], False)
+                if group:
+                    member = bus.group_status("peers")["tasks"][key]
+                    self.assertEqual(member["status"], "error")
+                    self.assertEqual(member["executionIssue"], "session_resume_unsupported")
+                with self.assertRaisesRegex(ValueError, "task_not_retryable"):
+                    bus.wake_retry(key)
+                cli.main(["_run_protocol", key])
+                spawn.assert_called_once()
+                self.assertFalse((self.home / "notifications").exists())
+                self.native.assert_not_called()
+                self.acp.assert_not_called()
+
+    def test_background_auto_rechecks_route_immediately_before_start(self):
+        for mode in ("cli", "app"):
+            with self.subTest(mode=mode):
+                self.configure("gemini", "acp")
+                # 暂停在创建 worker 的瞬间，改配置后从真实后台入口继续。
+                with mock.patch.object(bus.subprocess, "Popen") as spawn:
+                    pending = self.mcp("gemini", transport="auto", background=True)
+                key = pending["task"]
+                self.assertEqual(spawn.call_args.args[0][-2:], ["_run_protocol", key])
+                self.configure("gemini", mode)
+                self.native.reset_mock()
+                self.acp.reset_mock()
+                cli.main(["_run_protocol", key])
+                record = bus.load_task(key)
+                self.assertEqual(record["requestedTransport"], "auto")
+                if mode == "cli":
+                    self.assertEqual(record["transport"], "cli")
+                    self.assertEqual(self.native.call_args.args[0], [self.bins["gemini"], "-p", "check"])
+                    self.native.assert_called_once()
+                else:
+                    self.assertEqual(record["status"], "route_blocked")
+                    self.native.assert_not_called()
+                self.acp.assert_not_called()
+
+
 class TestRouting(unittest.TestCase):
     def setUp(self):
         self.bins = {"claude": "native", "acpx": "wrapper", "agy": "local"}

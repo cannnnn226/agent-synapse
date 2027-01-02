@@ -1,10 +1,10 @@
 # Agent Synapse (`synapse`)
 
-**把本机所有孤立 AI Coding Agent 连成一张全可见、零轮询、可互相唤醒的神经总线。**
+**在本机 Agent 之间派单、监听结果，完成后回传到发起会话或发出系统通知。**
 
-支持 **Antigravity、Codex、Claude Code、OpenCode、Cursor**（以及 Gemini CLI、Windsurf、ZCode 等任意可插拔 Agent / ACP 服务）的 **N×N 自由互控（含自己操控自己）**——既支持零权限的原生 CLI / ACP 协议直连，也支持在用户肉眼可见的原桌面 App / 终端 TUI 中温和派单、自动监听并回传唤醒。
+可通过 CLI / ACP 调用 Agent，也可向可定位的桌面 App 或终端 TUI 发送消息。支持范围和实测情况见下方矩阵。判断原会话是否收到消息，请同时看 `deliveryState=delivered_verified` 和 `receiptVerified=true`。
 
-> 纯 Swift 原生桌面操控引擎与神经突触控制台（`~1 MB`，零第三方依赖，中英双语）+ 纯 Python 3.9+ 标准库神经总线（`kqueue` + `launchd` 零轮询，无任何 `pip` 依赖）。
+> Swift 原生桌面引擎与中英双语控制台 + Python 3.9+ 标准库总线。任务监听使用 `kqueue` 和 `launchd`，发送后会短时读取会话记录核对实收。无需 `pip` 依赖。
 
 ---
 
@@ -26,21 +26,14 @@
 
 ## 核心特性
 
-1. **N×N 全互联 & 自己唤醒自己**：不再受限于厂商私有 Computer Use，任意 Agent 都可向其他 Agent（或同家另一个会话）派单并在完成后自动唤醒原发起方，内置 `depth` 递归防死循环护栏。
-2. **五大可选通道，按 Agent 独立配置**：
-   - **`app`（原窗口 App）**：在原桌面窗口中可见运行、温和回传与一键切到会话；
-   - **`tui`（终端 TUI）**：与桌面 App 解耦，绑定本机终端（Wave / Terminal / iTerm2 / Ghostty / WezTerm / Warp），一键自动新开标签页续聊；
-   - **`cli`（原生 CLI）**：纯协议层直连，零系统权限、零焦点打扰；
-   - **`acp`（ACP 协议）**：标准 Agent Client Protocol JSON-RPC 2.0 零权限直连（内置自动探测 OpenCode / Gemini CLI，也支持自定义 ACP Server）；
-   - **`notify`（仅提醒我）**：只弹 macOS 系统横幅提醒你，不自动唤醒 Agent，也不操作任何窗口。
+1. **跨 Agent 派单**时，`run` 用 CLI / ACP 执行任务，`prepare` + `confirm` 跟踪已发到原会话的任务，`send` 单向发送，不启动监听。支持向同一 Agent 派单，`prepare` 通过 `depth` 限制嵌套深度。
+2. **按用途选通道**时，协议执行用 `--transport`。单向投递用 `--mode`，任务回传用 `--wake-mode`。可选原窗口 `app`、终端 `tui`、原生 `cli` 或系统通知 `notify`。Codex 默认和 `cli` 回传走 `codex_queue`，通过参数或配置选 `app` 才走桌面。`run --background` 默认仅通知。
 3. **温和桌面接管 & 硬安全护栏**：
    - 回传前通过 macOS 原生 `CGEventSourceSecondsSinceLastEventType` 检测键鼠空闲（默认 ≥ 2 秒），并经原生 AX 辅助功能树核查输入框草稿（`draft-check`）；**用户正在打字或输入框有草稿时绝不抢焦点、绝不覆盖草稿**，柔和退避为系统通知并支持 `synapse wake-retry`。
    - **方向边界透明**：发往 Codex 走原生队列（全程零切窗）；发往 Electron 桌面 App（如 Antigravity）在窗口非激活时受 Chromium 限制会先等空闲再微闪 ~0.25 秒发送并立刻还原原前台窗口；如需严格禁止切窗，可传 `--no-flash` / `noFlash: true` 直接退避为系统通知。
    - 终端新标签跳转内置 **AX 实证安全闸**：未确认真正打开新标签或新窗口时立刻中止，绝不向用户当前正在跑任务的终端窗格误输入命令。
-4. **6 态生命周期感知 + 卡住求救 + Barrier 并行汇聚**：
-   - 实时追踪 `prepared → watching → working → stop / error / interrupted`，支持 `--stall-timeout` 检测对方卡在权限审批时主动触发 `needs_input` 求救。
-   - 主 Agent 可同时扇出多个子任务（`--group` + `--group-size`），总线等全部子任务到终态后**只汇总唤醒主 Agent 一次**。
-5. **防 Prompt Injection 只读验收**：唤醒仅投递固定短模板与任务 ID，绝不把外部正文直接塞进唤醒指令；发起方醒来后通过 `synapse result <task>` 在只读通道校验 SHA-256 与锚点后提取正文。
+4. **监听任务**从 `prepared` 进入 `watching`、`working`，记录 `stop`、`error` 或 `interrupted`。`--stall-timeout` 可触发 `needs_input` 提醒。同一发起会话用 `--group` 和 `--group-size` 将多个任务合成一份完成摘要。
+5. **只读验收**时，唤醒用固定模板和任务 ID，回复正文留给发起方通过 `synapse result` 校验后读取。外部返回的文本仍应当作不可信输入。
 6. **原生神经突触控制台（`AgentSynapse.app`）**：
    - **神经突触与路由**：实时交互拓扑画布，自动过滤**仅展示本机已安装的 Agent / App / 终端 / CLI**，支持草稿预览与显式保存（`⌘S`）/ 还原；
    - **任务监控台**：`活跃 / 已归档` 双视图，支持 **按目标会话 / 按源会话 / 按状态 / 时间流** 4 种分组、整会话一键归档/恢复/切到会话、双页签实时搜索、AGY/ZCode 会话标题自动同步、展开/收起状态持久化、窗口尺寸固定与防积压自动清理；
@@ -48,43 +41,68 @@
 
 ---
 
-## 支持矩阵（全量实机验证）
+## 如何判断是否送达
 
-> 以下全部 Agent 与终端均已在 macOS 实机逐一安装并端到端实测验证。
+**先看实收字段，再决定下一步。** `status` 可能保留执行终态或发送动作。即使显示 `woken`、输入框已清空或终端已收到字节，也可能仍待确认。
 
-### Agent 支持列表
+| `deliveryState` | 含义与处理 |
+| --- | --- |
+| `delivered_verified` | 同时有 `receiptVerified=true` 才表示原会话已收录这条消息。任务是否完成、结果是否正确要另查 `status` 和 `result`。 |
+| `queued` / `submitted_unconfirmed` | 已排队或可能已写入。保留返回的标识，只复核原会话，禁止自动补发或换通道再发。 |
+| `deferred` | 查看 `receiptDetail`。确凿写入前退避的任务不会残留阻碍后续同文原生实收的在途记录，也不得通过 `wake-retry` 或重启复核认领外部同文消息；未提交残文（写中中止，输入框可能遗留文本但未触发提交）会单独归类，严禁误判为「待重试」或自动重发；仅允许重试（`autoResendAllowed=true`）的写前退避任务，解除草稿或定位问题后才可重新尝试。 |
+| `notified` | 已发系统提醒，不代表 Agent 收到。回退通知也不能替代原会话回执。 |
 
-| Agent | 原窗口 App (`app`) | 终端 TUI (`tui`) | 原生 CLI (`cli`) | 原生 ACP（零权限） | 说明 |
-| --- | --- | --- | --- | --- | --- |
-| **Antigravity (`agy`)** | ✅ 派单 / 监听 / 草稿检测 / 侧栏切会话 / 标题同步 | — | ✅ `agy --print` 零权限直连 | — | 自动读取 `conversation_summaries.db` 同步改名后的会话标题 |
-| **Codex (`codex`)** | ✅ `ChatGPT.app` 原生队列回传 / 草稿检测 / 侧栏切会话 | ✅ 6 大终端新标签续聊 | ✅ `codex exec` + 会话 ID 捕获 | ✅ 支持 `acpx` | 自动跳过小浮窗优先抬起主窗口 |
-| **ZCode (`zcode`)** | ✅ 6 态 SQLite WAL 监听 / 草稿检测 / 温和发送 / 聚焦与归档识别 | — | — | — | 封闭桌面 App 标杆适配，支持已归档会话状态识别 |
-| **Claude Code (`claude`)** | 🧪 `Claude.app` 仅基础聚焦（推荐走 TUI / CLI） | ✅ 6 大终端新标签 `claude --resume` | ✅ `claude -p` + 会话 ID 捕获 | ✅ 支持 `acpx` | 推荐默认 `tui` 或 `cli` 通道 |
-| **OpenCode (`opencode`)** | — | ✅ 终端直接运行 | ✅ `opencode run` | ✅ **自动识别 `opencode acp`**（实测零配置直连 + 会话 ID 捕获） | 安装即自动优先走标准 ACP JSON-RPC 2.0，零权限 |
-| **Gemini CLI (`gemini`)** | — | ✅ 终端直接运行 | ✅ `gemini -p`（需先完成登录） | ✅ **自动识别 `gemini --acp`**（需先完成登录） | 安装即自动探测 CLI 与 `--acp` 通道 |
-| **Cursor (`Grok Build`) / Windsurf (`Devin`)** | ✅ 窗口拉起 / 聚焦 / MCP 发起调度 | — | — | — | 可直接通过 MCP 作为发起方调起其他 Agent，深度监听可按 `TargetAdapter` 扩展 |
+对 AGY、Codex、ZCode 和 Claude，`send` 和任务回传会在发送前尝试记录会话位置。遇到原生提交未确认或 `rpc_response_lost` 时，总线只读检查原会话中从该位置起新增的用户消息。归属明确、正文 SHA-256 相符且可以唯一认领才确认。`send` 发送前会去掉正文首尾空白，核验时按实际发出的正文比较，保留实收消息的空白差异。缺少基线、存储被替换、重复或归属不清均不能确认。复核发现迟到的重复消息时，会返回 `late_duplicate_detected`，该次复核不再确认实收。
 
-### 终端支持列表（用于 `tui` 通道自动新标签进入会话）
+分组时，`synapse group-status` 中的 `wakeTask` 是负责汇总的任务，`wakeDelivered=true` 表示原会话实收。排队、动作成功或回退提醒都不会结束其他成员的等待。显式 `notify` 成功可结束等待，此时 `woken=true`、`wakeDelivered=false`。首次汇总和重试都核对来源、人数和成员记录，任一成员要求 `noFlash` 就整组沿用。记录缺失、混组或人数矛盾时停止，保留各成员的执行结果。
 
-| 终端 | 状态 | 实现方式（全部实机验证） |
+## 重启后自动恢复监听与回传
+
+电脑重启后，只要 AgentSynapse 或接入了 `synapse mcp` 的宿主再次启动，Synapse 就会检查中断的监听和待确认的回传。已经确认且绑定原会话的任务无需再次执行 `confirm`。
+
+- **自动启动**　要在登录后立即恢复，可将 `/Applications/AgentSynapse.app` 加入 macOS 登录项，或由用户级 LaunchAgent 以 `--background` 启动。App 有待处理记录时会定期复查，MCP 服务启动时也会扫描一次。
+- **继续监听**　Synapse 检查工作进程锁。旧版本没有锁时，在 macOS 上还会核对进程身份和任务参数。日志缺失、暂时为空或数据库繁忙时，任务进入 `waiting_target`。目标就绪后从原会话的记录位置继续读取。
+- **避免重复执行**　已经归档、取消、被用户打断或尚未确认的任务不会重新执行。若协议进程失联且无法核实结果，任务会标为 `manual_required`，保留已有证据。已持久化且校验通过的结果可以用 `synapse result <任务 ID>` 读取。
+- **避免重复投递**　原回传尚未尝试时可接续发送。明确发生在发送前的临时失败最多自动重试 3 次。已排队、提交后回执不明或发送中断时，只核对原会话。组内末位成员取消后仍可核实先前发出的组通知，成员本身继续保持取消状态。
+- **查看进度**　任务监控台、`synapse status <任务 ID>`、`synapse list` 和 `synapse setup --doctor` 会显示恢复状态、原因与建议操作。MCP 对应入口为 `synapse_status`、`synapse_list` 和 `synapse_agents`。这些诊断不会触发重发。
+- **权限**　恢复监听需要会话存储可读。桌面操作和系统通知仍受 macOS 授权及 `--no-flash` 限制。没有原会话基线，或存在重复、归属不明的记录时，系统保留待核实状态。
+
+## 支持矩阵
+
+### Agent 与实收依据
+
+| Agent | 可用路径 | 实测范围与实收依据 |
 | --- | --- | --- |
-| **Wave Terminal (`Wave.app`)** | ✅ 已实测 | 单次 macOS `Cmd+T` + AX 实证确认新标签（杜绝多开与误写旧窗格）+ 实机 shell 执行通过 |
-| **macOS 终端 (`Terminal.app`)** | ✅ 已实测 | 原生 AppleScript 新标签执行（兼容中英文 `Terminal` / `终端`）+ 实机 shell 执行通过 |
-| **iTerm2 (`iTerm.app`)** | ✅ 已实测 | 原生 AppleScript 新标签执行 + 实机 shell 执行通过 |
-| **Ghostty (`Ghostty.app`)** | ✅ 已实测 | 原生菜单栏 `New Tab` + 实机 shell 执行通过 |
-| **WezTerm (`WezTerm.app`)** | ✅ 已实测 | 原生菜单栏 `New Tab` + 实机 shell 执行通过 |
-| **Warp (`Warp.app`)** | ✅ 已实测 | 自动拉起、聚焦与快捷键开标签（首次使用需先完成 Warp 登录） |
+| **Antigravity (`agy`)** | `app`、`agy --print` | 已开窗时支持后台投递，实收查 `transcript_full.jsonl` 新增用户请求。严格后台模式不启动可能抢前台的窗口，符合条件的 `send` 和 `reply` 可在原单等待窗口就绪。 |
+| **Codex (`codex`)** | `codex exec`、`codex_queue`、`app`、`tui`、`acpx` | 队列号只说明已排队。实收核对原线程 rollout 的用户消息，线程元数据冲突时拒签。ChatGPT 桌面长文同轮插话已有现场样本，缺本次提交证明时仍保持未确认。 |
+| **ZCode (`zcode`)** | `app`，SQLite WAL 监听 | 隔离数据库验证，原窗口实收未测。要求 `dispatch.state=drained`、无附件，且输入意图与可见正文一致。 |
+| **Claude Code (`claude`)** | `claude -p`、`tui`、`app`、`acpx` | `Claude.app` 原窗口实收未测。读取 `projects/*/<session>.jsonl`，排除 `sessionId` 冲突的消息。 |
+| **OpenCode (`opencode`)** | `opencode run`、`opencode acp`、原会话绑定 | 独立实测在隔离的 OpenCode 2.5.1 服务中核对了原会话实收。仓内自动化使用模拟服务。 |
+| **Gemini CLI (`gemini`)** | `gemini -p`、`gemini --acp` | 协议执行，未验证图形宿主原会话实收。 |
+| **Cursor / Windsurf** | 可通过 MCP 发起调度 | 未验证图形宿主原会话实收。 |
+
+### 终端后台投递
+
+既有窗格需要定位信息。WezTerm、iTerm2 和 Terminal.app 还会核对 TTY 前台进程、内核 `argv` 中的会话参数和可见草稿。仅有 `ps` 展平文本、参数冲突或屏幕不可核实时会停止。
+
+| 宿主 | 行为与验证范围 |
+| --- | --- |
+| **WezTerm** | 隔离的真实 mux 双窗格已验证目标收字节，接收端是字节记录器。正文与回车分开发送，回车前复核窗格、进程与完整回显。为兼容无回显模式，也允许整屏与写前空提示符画面完全相同，此时无法辨别刷新延迟或输入被清空。 |
+| **iTerm2** | JXA 分两次写正文和回车，要求完整回显，并在每次写入前复核窗格与输入。仅模拟验证，图形宿主未测。 |
+| **Terminal.app** | 写入前二次枚举，按 TTY 定向执行 `do script`，没有正文与回车之间的独立复核。仅模拟验证，图形宿主未测。 |
+| **Ghostty / Wave / Warp** | 普通窗格缺少草稿或归属证明，Ghostty 通常返回 `terminal_state_unverifiable`，Wave / Warp 返回 `terminal_bg_unsupported_host`。已绑定的 OpenCode 走回环服务，不操作外层终端。三款图形宿主均未验证实收。 |
 
 ---
 
 ## 支持的操作系统与环境要求（按需满足）
 
-当前仅在 **macOS 12+（Apple Silicon & Intel）** 完成全量实机验证，按你实际使用的 Agent 通道准备环境即可：
+面向 **macOS 12+**。下表列出所需环境，实测范围以支持矩阵为准。
 
 | 使用场景 | 必需环境 | 说明 |
 | --- | --- | --- |
-| **只用原生 CLI / ACP 互控**（如 `codex` / `claude` / `agy` / `opencode` / `gemini`） | **macOS 12+** + **Python 3.9+** | **零权限、零编译、零第三方依赖**，无需安装 `.app`，无需授予辅助功能或屏幕录制权限 |
-| **需要控桌面 App（ZCode / Antigravity / ChatGPT）或终端 TUI / 图形控制台** | **macOS 12+** + **Python 3.9+** + **Xcode Command Line Tools (`swiftc`)** | 需要构建并授权 `AgentSynapse.app` 一次 **辅助功能** 与 **屏幕录制** 权限 |
+| **只用协议执行或 OpenCode 绑定服务** | **macOS 12+** + **Python 3.9+** + 相应 CLI 或服务 | 无需编译桌面 App 或授予辅助功能、屏幕录制权限 |
+| **终端后台窗格投递** | Python 和相应终端宿主 | WezTerm 需要可访问的 mux，iTerm2 和 Terminal.app 可能需要 macOS 自动化授权 |
+| **桌面 App 控制或图形控制台** | **macOS 12+** + **Python 3.9+** + **Xcode Command Line Tools (`swiftc`)** | 从源码构建 `AgentSynapse.app`，按功能授予辅助功能与屏幕录制权限 |
 
 ---
 
@@ -110,7 +128,7 @@ synapse integrate apply    # 一键接入（幂等，也可在 App「权限与�
 synapse integrate remove   # 一键干净移除
 ```
 
-### 2. 授予桌面权限（仅桌面 App / TUI 模式需要）
+### 2. 授予桌面控制权限（按需）
 
 打开 `/Applications/AgentSynapse.app`，在左侧 **「权限与守护」** 授予 **辅助功能** 与 **屏幕录制** 权限（全机所有 Agent 通过本机 Unix Socket 共享这份唯一授权）：
 
@@ -186,10 +204,61 @@ synapse run --to agy --prompt "梳理模块依赖关系"
 synapse config set-acp --agent opencode --cmd opencode acp
 synapse run --to opencode --transport acp --prompt "重构 utils 模块"
 
-# 后台异步 + Barrier 并行扇出（全部完成后仅汇总唤醒发起方一次）
+# 同一发起会话并行派单，全部结束后默认发一条汇总通知
 synapse run --to codex --group g1 --group-size 2 --background --prompt "跑后端单测"
 synapse run --to claude --group g1 --group-size 2 --background --prompt "查安全边界"
+synapse group-status g1
 ```
+
+### 路由策略硬边界、外部消息零接管与受控冷启动
+
+- **用户配置为唯一权威**：在 `~/.agent-synapse/config.json`（或桌面控制台）中为各 Agent 配置的方式（`app` / `tui` / `cli` / `acp` / `notify`）、目标 App、终端与禁用状态，在 `CLI`、`MCP`、`App`、后台 worker、重试和恢复所有入口强制生效。发起方传入冲突参数（如对配置为 `app` 的目标调用 `run --transport cli` 或 `send --mode cli`）、或历史遗留任务与现行配置冲突时，直接返回 `route_blocked`（`route_policy_blocked:*`），零进程启动、零静默降级；任务结果仍可通过 `synapse result` 与监控台只读获取。
+- **外部消息隔离边界**：Synapse 仅对由 Synapse 实际投递并记录提交证明的任务和消息执行确认与实收核验——未由 Synapse 投递的 `prepared` 准备单在显式路由配置下禁止被外部同文 `confirm`，无驱动提交证据的超时/写中止禁止认领外部同文事件；外部工具或人工操作本身不受 Synapse 管控。
+
+### 同一对话多轮双向通信
+
+支持在同一对 Agent 会话之间维护独立的对话（`conversationId`），允许同一对会话并行开启多个互不串线的话题，按条记录方向、状态、`replyToMessageId` 与实收锚点，并严格校验参与方访问权限（非参与方拒读、拒发、拒回复）：
+
+```bash
+# 发起一条新对话
+synapse send --from "agy:$AGY_SID" --to "codex:$CODEX_SID" \
+  --new-conversation --topic "路由与冷启动验收" --text "首轮询问内容"
+
+# 在同一对话内直接回复某条消息（自动翻转方向，不另建孤立任务）
+synapse reply --to-message "$MSG_ID" --from "codex:$CODEX_SID" --text "次轮回复内容"
+
+# 在同一对话内发起任务或复验（自动回传挂回原任务，复验另开独立任务 ID）
+synapse prepare --from "codex:$CODEX_SID" --to "agy:$AGY_SID" \
+  --conversation "$CONV_ID" --reply-to "$MSG_ID" < prompt.txt
+
+# 查看对话列表与完整时间线（支持 --participant 鉴权）
+synapse conversations list --participant "agy:$AGY_SID"
+synapse conversations show "$CONV_ID" --participant "agy:$AGY_SID"
+```
+
+MCP 同步提供 `synapse_reply` 与 `synapse_conversations`，桌面任务监控台提供「按对话 / By Conversation」视图与逐条「回复」入口。
+
+### 原 App 默认无残文直返终答与兼容边界（`returnVia=auto / inline / wake`）
+
+普通用户在原 App 对话中调用 `prepare` / `synapse_prepare` **未显式传 `returnVia` 与 `wakeMode` 时，默认采用 `returnVia="auto"` 无残文路径**（不新增常驻 MCP 工具，不改用户 App 路由，保留显式 `returnVia="wake"` / `--wake-mode app` 与旧任务约定）：
+
+1. **仍在等待的原 App 单任务（默认零残文直返）**：原消息由 Synapse 实际投递并实收绑定到目标原会话后，同一发起会话调用 `result --wait` / `synapse_result(waitSeconds)` 即可直接取回经过归属、终答和内容 SHA-256 校验的回复正文——全程对发起端 **0 输入框写入、0 残文、0 通知、0 CLI/队列降级**，并发等待严格单次认领返回（`firstInlineReturn=true` 仅出现一次，绝不重复追加或双通道回传），超时返回 `waiting: true, timedOut: true` 可续等，取消立即唤醒（`task_cancelled`）。
+2. **未等待的默认异步任务（无侵入优先 + 非原子共享输入框可见退避）**：若调用方未调用 `result(waitSeconds)` 等待而任务在后台完成，优先使用已登记的无侵入原会话原子通道（如 `bound_session` 本地 HTTP 回环）；若发起端仅为不具备原子提交能力的共享 GUI 编辑器（如 ChatGPT / Antigravity / ZCode），则自动在写入前安全退避（`preflight_shared_editor_non_atomic_submit`，0 字符写入、0 残文），发出可见的系统完成提醒并完整保留可经 `synapse result` 领取的结果，绝不悄悄禁用提醒或将无人等待的任务伪标为 `returned_inline` / `woken`。
+3. **离线恢复、显式 `wake` 与不支持边界**：调用方离线期间完成的已认领直返单在重启恢复时仅标记 `deliveryState="inline_ready"`、`inlineReturned=false`，仅在原发起会话通过归属与内容校验实际读取后才推进为 `returned_inline`（`receiptVerified=false`）；用户显式指定 `returnVia="wake"` 或显式 `--wake-mode app`（以及历史旧 `task.json`）保持原有窗口唤醒约定；显式 `returnVia="inline"` 仍严格拒绝组任务、自调用、非 `app` 发起方及 `synapse_run` 协议直连：
+
+```bash
+# 默认无残文用法（原 App 单任务无需显式传 --return-via，直接 --wait 取回终答；显式要求仅直返也可传 --return-via inline）
+PREP=$(synapse prepare --from "codex:$CODEX_SID" --to "agy:$AGY_SID" < prompt.txt)
+TASK_ID=$(printf '%s' "$PREP" | python3 -c 'import json,sys; print(json.load(sys.stdin)["task"])')
+MARKER=$(printf '%s' "$PREP" | python3 -c 'import json,sys; print(json.load(sys.stdin)["marker"])')
+synapse send --from "codex:$CODEX_SID" --to "agy:$AGY_SID" --text "${MARKER}$(cat prompt.txt)"
+synapse confirm "$TASK_ID" --from "codex:$CODEX_SID"
+
+# 有限等待终答（超时返回 waiting=true 可继续调用；重复读取仍走完整一致性校验）
+synapse result "$TASK_ID" --from "codex:$CODEX_SID" --wait 120
+```
+
+MCP 同构用法（复用现有 17 个工具）：`synapse_prepare(...)`（默认 `returnVia="auto"`，或显式 `returnVia="inline"`）→ `synapse_send(...)` → `synapse_confirm(task=..., from=...)` → `synapse_result(task=..., from=..., waitSeconds=120)`。
 
 ### 路由与终端配置（也可在控制台 App 中可视化配置）
 
@@ -197,31 +266,50 @@ synapse run --to claude --group g1 --group-size 2 --background --prompt "查安�
 synapse config show
 synapse config set-wake --agent all --mode app             # 全部统一走原窗口 App
 synapse config set-wake --agent claude --mode tui          # Claude Code 走终端 TUI
-synapse config set-terminal --agent claude --terminal Wave # 绑定 Claude TUI 到 Wave 终端
+synapse config set-terminal --agent claude --terminal WezTerm # 选择 WezTerm，投递时核对宿主与会话
 synapse config set-app --agent codex --app ChatGPT         # 绑定 Codex 到 ChatGPT App
 synapse config reset                                       # 恢复智能默认
 ```
 
-### 可见桌面 App 派单闭环（如 ZCode / Antigravity）
+### 向原会话发消息与复核
+
+`send` 只发一条消息，不等待结果。
 
 ```bash
-# 1. 登记派单（--from auto 自动识别当前宿主）
-synapse prepare --from auto --to zcode:<sessionId> < prompt.txt
+# 单向发送，SESSION_ID 为目标会话 ID；可选 --title 指定任务监控台显示的简短中文工作摘要（MCP 参数为 title）
+synapse send --to "codex:$SESSION_ID" --mode cli --title "核对当前测试结果" --text "请核对当前测试结果"
 
-# 2. 核对窗口与草稿 → 温和聚焦/后台发送 → 确认进入零轮询监听
-synapse gui draft-check --app ZCode
-synapse gui bg-send --app ZCode --file stamped_prompt.txt
-synapse confirm <task>
+# 只读复核单向消息，将返回的 receiptId 传入
+synapse wake-retry "$RECEIPT_ID"
+```
 
-# 3. 查询状态 / 收到唤醒后只读验收 / 取消
-synapse status <task>
-synapse result <task>
-synapse cancel <task>
+- **单向消息**在保存了发送前的会话位置和正文摘要后返回 `receiptId`（`send-…`）。也可传唯一对应一条本地单向记录的 Codex `queueId`。存在多个匹配时返回 `ambiguous_queue_id`。两种标识均只查原会话，不补发。本地可能更新认领记录，复核结果看实收字段，`status` 仍可能保留首次发送时的值。MCP 用 `synapse_wake_retry` 的 `task` 参数传同一标识。
+- **任务回传**用 `synapse status "$TASK"` 查看，组回传用 `wakeTask` 对应的任务 ID。`synapse wake-retry "$TASK"` 遇到已尝试写入的任务只复核，有确切写前退避记录（如 `preflight_draft_not_empty`）时可能重新投递。`autoResendAllowed=false` 时禁止重发，旧版含混的草稿错误或缺少回执也不能作为重发依据。取结果用 `synapse result "$TASK"`，取消监听用 `synapse cancel "$TASK"`。
+- **没有可用标识**时，直接查看原会话。再次调用 `send` 会创建新请求，可能重复投递。
+
+桌面投递能直接发送多段正文和带空格缩进的列表。选择把长内容放进共享文件、只发送简短提示时，收件人需要有权读取该文件，实收凭证只覆盖提示本身。Synapse 不会自动把正文改写成文件链接。
+
+遇到写入后无法核验的情况，查看回执中的 `readbackFailure`（若有）。它记录失败阶段、已写 UTF-16 长度、顶层读数、段落数和原因码，不记录输入框正文。未提交时不会自动删除残文或重新投递。
+
+### 在桌面或终端会话派单并跟踪结果
+
+先用 `prepare` 登记，再将返回的 `marker`（含两个换行）和去除首尾空白的原正文拼接后发送。`prepare --no-flash` 限制完成后的回传，首次发送也要单独指定 `--no-flash`。
+
+```bash
+# 在可识别发起会话的环境中登记，可选 --title 指定监控台工作摘要（不传时本地自动脱敏提取，绝不落完整对话或密钥）
+synapse prepare --from auto --to "zcode:$SESSION_ID" --title "修复前端滚动定位" --no-flash < prompt.txt
+
+# stamped_prompt.txt 内容为 marker 紧接原正文
+synapse send --to "zcode:$SESSION_ID" --mode app --no-flash < stamped_prompt.txt
+
+# 用登记时的 task 核对原会话中的派单并启动监听
+synapse confirm "$TASK"
+synapse status "$TASK"
 ```
 
 ### 过程文件防积压清理
 
-Synapse 默认在后台自动滚动清理超过 **14 天** 或超出 **200 条** 的已结束派单及其过程日志（始终保护运行中/待重试任务），也可手动预览与清理：
+Synapse 默认在后台滚动清理超过 **14 天** 或超出 **200 条** 的已结束派单及其过程日志，也可手动预览与清理。
 
 ```bash
 synapse prune --dry-run                    # 预览可清理项
