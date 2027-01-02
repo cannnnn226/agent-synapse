@@ -21,6 +21,18 @@ def inventory() -> dict[str, Any]:
         mode = policy["effectiveMode"]
         # 绑定服务不经过终端，不能拿外层宿主的可写性判断 HTTP 投递。
         driver = terminal_bg.normalize_terminal_driver(policy["effectiveApp"]) if pane and mode == "tui" else None
+        # 原进程队列与窗格按键是独立能力。此处只列条件，不探测会话或推断界面可见。
+        pane_reason = None
+        route = None
+        if driver:
+            pane_reason = terminals[driver]["blockedReason"] if driver in terminals else "terminal_bg_unsupported_host"
+            if driver in terminals:
+                if name == "claude":
+                    route = "tui_claude_peer"
+                elif name == "codex" and adapters.find_wake_cli(name):
+                    route = "tui_codex_queue"
+        elif bound and name == "opencode" and mode in ("auto", "acp", "tui"):
+            route = "bound_original_session"
         reason = policy["blockedReason"]
         if not reason:
             if mode == "notify":
@@ -33,8 +45,8 @@ def inventory() -> dict[str, Any]:
                 reason = "acp_session_binding_unsupported"
             elif not backend:
                 reason = "unsupported_authoritative_store"
-            elif driver:
-                reason = terminals[driver]["blockedReason"] if driver in terminals else "terminal_bg_unsupported_host"
+            elif driver and not route:
+                reason = pane_reason
         hosts[name] = {
             "enabled": policy["allowed"],
             "supportsPrepareCaller": name in callers,
@@ -45,6 +57,10 @@ def inventory() -> dict[str, Any]:
             "effectiveMode": mode,
             "supportsTerminalPane": pane,
             "terminalDriver": driver,
+            "terminalPaneBlockedReason": pane_reason,
+            "terminalSessionRoute": route,
+            "terminalSessionRequiresVerification": bool(route),
+            "terminalVisibilityVerified": False,
             "verifiedDeliveryBlockedReason": reason,
         }
     return {

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import config as cfg_mod
+from . import config as cfg_mod, gemini_resume, terminal_session
 
 UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 CODEX_SESSION_RE = re.compile(r"^session id:[ \t]*(" + UUID_RE.pattern + r")[ \t]*$", re.I | re.M)
@@ -537,7 +537,7 @@ def run_cli_prompt(
     # 只有 auto 可以选择执行器。acpx exec 无法绑定既有会话。
     if transport == "acpx" and target not in ACPX_SUPPORTED:
         return ProtocolRunResult(False, "acpx", "", error="unsupported_acpx_agent")
-    if session_id and (transport == "acpx" or target not in {"claude", "agy"}):
+    if session_id and (transport == "acpx" or target not in {"claude", "agy", "gemini"}):
         return ProtocolRunResult(False, "acpx" if transport == "acpx" else "cli", "",
                                  error="session_resume_unsupported")
     acpx_bin = None
@@ -559,6 +559,9 @@ def run_cli_prompt(
             return ProtocolRunResult(ok=False, transport="cli", text="", error="missing_claude")
         cmd = [exe]
         if session_id:
+            reason = terminal_session.claude_resume_guard(session_id)
+            if reason:
+                return ProtocolRunResult(False, transport, "", error=reason)
             cmd += ["--resume", session_id]
         cmd += ["-p", prompt]
     elif target == "agy":
@@ -579,12 +582,24 @@ def run_cli_prompt(
         if not exe:
             return ProtocolRunResult(ok=False, transport="cli", text="", error="missing_gemini")
         cmd = [exe, "-p", prompt]
+        if session_id:
+            env["GEMINI_CLI_HOME"] = env.get("GEMINI_CLI_HOME") or str(Path.home())
     else:
         return ProtocolRunResult(ok=False, transport="cli", text="", error="unsupported_cli_agent")
 
     before_sessions = set() if session_id else _snapshot_latest_session(target)
     if on_working:
         on_working()
+    # 运行回调可能阻塞。最后核对原终端归属，避免与刚打开的交互会话分叉。
+    if session_id and target == "claude":
+        reason = terminal_session.claude_resume_guard(session_id)
+        if reason:
+            return ProtocolRunResult(False, transport, "", error=reason)
+    if session_id and target == "gemini":
+        try:
+            cmd = gemini_resume.prepare(exe, session_id, prompt, work_dir)
+        except ValueError as exc:
+            return ProtocolRunResult(False, transport, "", error=str(exc))
     try:
         res = _run_cli_command(cmd, work_dir, env, timeout)
     except subprocess.TimeoutExpired:
@@ -592,6 +607,14 @@ def run_cli_prompt(
     except Exception as exc:
         return ProtocolRunResult(ok=False, transport=transport, text="", error=f"{transport}_error:{type(exc).__name__}")
 
+    if session_id and target == "gemini":
+        if res.returncode:
+            return ProtocolRunResult(False, transport, "", returncode=res.returncode, error="gemini_resume_failed")
+        try:
+            answer = gemini_resume.parse(res.stdout, session_id)
+        except ValueError as exc:
+            return ProtocolRunResult(False, transport, "", returncode=res.returncode, error=str(exc))
+        return ProtocolRunResult(True, transport, answer, session_id=session_id, returncode=0)
     out = (res.stdout or "").strip()
     ok = res.returncode == 0 and bool(out)
     detected_sid = session_id or ""

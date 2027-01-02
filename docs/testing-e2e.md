@@ -1,5 +1,25 @@
 # Agent Synapse 投递与实收测试指南
 
+## 独立验证 Wave 原终端续聊
+
+Apple 芯片的 macOS 上，需安装带签名的 Wave 后端和 npm 版 Claude Code。已验证 Wave 0.14.5、Claude Code 2.1.326。此项单独执行，默认回归不启动这两个程序。准备 Node.js 与隔离的 xterm 测试依赖。依赖仅用于终端可见区复核，安装后可离线运行。
+
+```bash
+deps=$(mktemp -d)
+npm install --prefix "$deps" --ignore-scripts --no-audit --no-fund @xterm/xterm@6.0.0
+for entry in cli mcp; do
+  SYNAPSE_TEST_NODE_MODULES="$deps/node_modules" /usr/bin/python3 -IB tests/run_wave_claude_offline.py "$(command -v claude)" "$entry" || exit 1
+done
+```
+
+脚本新建临时 HOME、独立 Wave 后端和两个终端块。隔离环境只允许回环网络，模型由本机模拟。先让原 Claude 交互进程产生首答，留下未提交的草稿，再让另一标签处于活动状态。分别通过独立的 CLI 进程和常驻 MCP 标准输入输出接口，以会话 ID 走 `prepare → send → confirm → result`，要求以下各项同时成立。
+
+1. 原终端的进程和会话未变，原始输出的新增部分出现了模型只对续聊请求返回的答案。公开取回的结果与该答案相同。
+2. 模型仅收到一次续聊请求，原会话的入队、同伴来源和终答顺序正确。会话中的发送进程必须与实际执行发送的 CLI 进程或 MCP 工作进程一致。
+3. 另一终端无输入，活动标签不变。测量结束后在测试终端只发一次回车，核对原草稿被完整提交。
+
+`verify_wave_screen.cjs` 以 Wave 测试终端的 145 列、48 行将输出回放到 xterm。要求增量加载、等待两秒后、重新加载三种状态的可见区内都有唯一的新答和原稿。另一终端两者都不能有。负对照在内存副本中清屏，检验历史字节仍在时窗口内的答案确已消失。此项未启动 Electron 前端，不证明窗口已绘制或真实模型可用。结束时检查测试进程已退出、临时 HOME 已删除。
+
 ## 运行仓内回归
 
 在 macOS 上准备 Python 3.9+ 和包含 `swiftc` 的 Xcode Command Line Tools，从仓库根目录运行。
@@ -106,6 +126,9 @@ bash scripts/run_e2e.sh --electron-offline "$fixture_dir/Electron.app" --report 
 | 协议选路和进程回收 | `test_protocol_routing.py`、`test_cli_cleanup.py` | CLI / MCP 的 `auto` 服从当前配置，后台任务执行前复核改动，检查实际选择的命令和参数。覆盖无配置探测、显式通道冲突、缺少 ACP 时禁止回退到 CLI、异会话过滤、超时与中断后回收 POSIX 进程组 |
 | 分组归属与回传 | `test_r4_full_bg.py`、`test_receipt_recovery.py` | 超额登记、旧组恢复 `noFlash`、缺成员、混组和人数冲突，重试前再查来源。保留 `executionIssue` 与 `returncode`，检查 `group-status` 和磁盘记录一致 |
 | 原会话实收与重启恢复 | `test_receipt_recovery.py`、`test_r4_full_bg.py` | 提交未确认、回执丢失、旧错误码、空白差异、迟到重复、并发同文、硬链接、存储替换和账本损坏；R8 已持久化未发出（并发幂等补发 1 次）、发送中断禁盲发、排队未消费与回执丢失迟到实收自动只读收敛、真实协议子进程 `SIGKILL` 零重放 prompt、混合 Barrier 组与组级收口断点 |
+| 按 ID 续聊 | `test_terminal_session.py`、`test_claude_peer.py` | 交互进程、宿主与会话归属，错进程和多候选拦截，独占认领、相同正文、迟到实收只读复核、父链终答 |
+| 协议与原终端 | `test_opencode_session_run.py`、`test_gemini_resume.py` | 原绑定单次发送，绑定撤销与超时，历史恢复的项目、UUID、活动终端和终答核验 |
+| 终端身份和回车 | `test_terminal_delivery.py`、`test_r4_full_bg.py` | 前台进程参数来自 `KERN_PROCARGS2`，拦截备注伪造的会话标志、不可读参数、草稿和错窗。模拟 WezTerm、iTerm2 的部分回显和写后变化，检查 Terminal.app 写前校验及 Ghostty / Wave / Warp 拒绝路径 |
 | 真实 WezTerm 私有 mux | `test_r4_full_bg.py` | CLI 短文、MCP 多行中文与表情发往非活动窗格，核对字节、回车、另一窗格和活动状态。错窗、错会话、未知会话应收 0 字节。接收器只记录字节，不消费 Agent 请求 |
 | OpenCode 绑定 | `test_bound_lifecycle.py`、`test_r4_full_bg.py` | 模拟回环 API，使用真实临时登记表和 SQLite 账本。检查定位冲突、撤销、同地址重绑、同会话 POST 顺序、其他会话独立撤销、回包丢失后的只读复查 |
 | AGY 后台任务与重启恢复 | `test_agy_lifecycle.py` | AGY 长任务 `GENERIC(RUNNING)`、条件计时器 `TimerCondition`、非 `invoke_subagent` 输出防误认、后台未结束时瞬时 `ERROR` 不提前终止与 `reply_changed` 完整性门禁；R8 真实 watcher 子进程 `SIGKILL` + 服务替身注册丢失 + PID 复用陷阱 + `synapse mcp` 启动入口自动恢复离线完成、正常活任务零打断对照、开机顺序目标存储暂未就绪不误判 `interrupted` |

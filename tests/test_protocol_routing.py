@@ -220,9 +220,18 @@ class TestRouting(unittest.TestCase):
             out = client.execute_protocol_prompt(agent, "test", transport=mode, session_id="previous")
             self.assertEqual(out.error, "session_resume_unsupported")
         self.run.assert_not_called()
-        out = client.execute_protocol_prompt("claude", "test", session_id="previous")
+        with mock.patch.object(client.terminal_session, "claude_resume_guard", return_value="") as guard:
+            out = client.execute_protocol_prompt("claude", "test", session_id="previous")
+            self.assertEqual(guard.call_count, 2)
         self.assertEqual(self.run.call_args.args[0], ["native", "--resume", "previous", "-p", "test"])
         self.assertEqual(out.session_id, "previous")
+
+    def test_claude_resume_refuses_live_or_uncertain_terminal_even_after_callback(self):
+        for reasons in (["claude_session_activity_unknown"], ["", "claude_session_active"]):
+            with mock.patch.object(client.terminal_session, "claude_resume_guard", side_effect=reasons):
+                result = client.execute_protocol_prompt("claude", "test", session_id="previous", transport="cli")
+                self.assertEqual(result.error, reasons[-1])
+        self.run.assert_not_called()
 
     def test_gemini_session_is_rejected_before_stdio_only_for_builtin_command(self):
         self.bins["gemini"] = "/fixture/gemini"

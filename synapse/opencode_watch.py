@@ -22,7 +22,7 @@ def request_id(task: dict[str, Any]) -> str:
     )
 
 
-def _registration(session: str) -> dict[str, Any]:
+def registration(session: str) -> dict[str, Any]:
     reg = bound.get_binding("opencode", session, include_revoked=True)
     if not reg:
         raise ValueError("binding_not_found")
@@ -40,12 +40,12 @@ def _verify(client: bound.OpenCodeOriginalSession, reg: dict[str, Any]) -> None:
         raise ValueError("owner_process_not_alive")
     if not client.bound():
         raise ValueError("session_identity_mismatch")
-    if _registration(client.target.session) != reg:
+    if registration(client.target.session) != reg:
         raise ValueError("binding_revoked")
 
 
 def baseline(session: str) -> dict[str, Any]:
-    reg = _registration(session)
+    reg = registration(session)
     client = bound.bound_client(reg)
     try:
         _verify(client, reg)
@@ -125,7 +125,7 @@ def _authority(task: dict[str, Any]) -> tuple[bound.OpenCodeOriginalSession, dic
                     and delivery.get("receiptVerified") is True)
             )):
         raise ValueError("bound_dispatch_unverified")
-    reg = _registration(session)
+    reg = registration(session)
     if reg["bindingId"] != base.get("bindingId"):
         raise ValueError("binding_revoked")
     client = bound.bound_client(reg)

@@ -1,7 +1,9 @@
 """从 CLI、MCP 配置写入到实际协议选择。仅运行隔离的 ACP 夹具，禁止真实投递。"""
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -138,10 +140,10 @@ class TestProtocolConfigConsistency(unittest.TestCase):
             self.native.assert_called_once()
             acp.assert_called_once()
 
-    def test_gemini_cli_cannot_resume_or_substitute_a_new_session(self):
+    def test_gemini_cli_invalid_id_cannot_substitute_a_new_session(self):
         cli.main(["config", "set", "--agent", "gemini", "--mode", "cli"])
         with mock.patch.object(subprocess, "Popen") as spawn, mock.patch.object(client, "run_acp_stdio") as acp:
-            self.assertEqual(self.run_cli("gemini:existing")["issue"], "session_resume_unsupported")
+            self.assertEqual(self.run_cli("gemini:existing")["issue"], "gemini_invalid_session_id")
             sent = cli.main(["send", "--from", "claude:source", "--to", "gemini:existing",
                              "--text", "check", "--new-conversation"])
             reply = self.mcp("synapse_reply", messageId=sent["messageId"], text="followup",
@@ -154,6 +156,50 @@ class TestProtocolConfigConsistency(unittest.TestCase):
             spawn.assert_not_called()
             self.native.assert_not_called()
             acp.assert_not_called()
+
+    def test_gemini_history_cli_and_mcp_verify_project_response_and_open_terminal(self):
+        config.set_wake_mode("gemini", "cli")
+        sid = "ee000009-0000-4000-8000-000000000682"
+        dst = "gemini:" + sid
+        project = str(self.home.resolve())
+        base = self.home / ".gemini"
+        chats = base / "tmp" / "probe" / "chats"
+        chats.mkdir(parents=True)
+        (base / "projects.json").write_text(json.dumps({"projects": {project: "probe"}}))
+        (chats / "session-example.json").write_text(json.dumps({
+            "sessionId": sid, "projectHash": hashlib.sha256(project.encode()).hexdigest(),
+            "messages": [{"type": "user", "content": "history"}],
+        }))
+        output = json.dumps({"session_id": sid, "response": "original"})
+        self.native.return_value = subprocess.CompletedProcess([], 0, output, "")
+        with mock.patch.dict(os.environ, GEMINI_CLI_HOME=str(self.home), SANDBOX="", GEMINI_SESSION_ID=""), \
+             mock.patch.object(client.gemini_resume, "_terminal_open", return_value=False) as active, \
+             mock.patch.object(client, "run_acp_stdio", side_effect=AssertionError("unexpected ACP")), \
+             mock.patch.object(os, "getcwd", return_value=project):
+            with self.assertRaisesRegex(ValueError, "invalid_session"):
+                self.run_cli("gemini:")
+            for result in (self.run_cli(dst), self.mcp("synapse_run", to=dst, prompt="check")):
+                self.assertEqual((result["targetSession"], result["text"]), (sid, "original"))
+                self.assertEqual(result["targetSessionRoute"], "cli_history")
+                self.assertFalse(result["targetTerminalOutputVerified"])
+                self.assertFalse(result["targetReceiptVerified"])
+                self.assertFalse(bus.load_task(result["task"])["isolatedWorkspace"])
+            self.assertEqual(self.native.call_count, 2)
+            for call in self.native.call_args_list:
+                self.assertEqual(call.args[0], [self.bins["gemini"], "--resume", sid, "--output-format",
+                                               "json", "--prompt=check"])
+                self.assertEqual(call.args[1], project)
+            for rc, reason in ((0, "gemini_invalid_response"), (1, "gemini_resume_failed")):
+                self.native.return_value = subprocess.CompletedProcess([], rc, output.replace(sid, "other"), "PRIVATE")
+                res = self.run_cli(dst)
+                self.assertEqual(res["issue"], reason)
+                self.assertNotIn("PRIVATE", str(res))
+                self.assertFalse(res["targetAutoResendAllowed"])
+            active.return_value = True
+            self.assertEqual(self.run_cli(dst)["issue"], "gemini_terminal_required")
+            active.side_effect = OSError("PRIVATE")
+            self.assertEqual(self.mcp("synapse_run", to=dst, prompt="check")["issue"], "gemini_terminal_unverified")
+            self.assertEqual(self.native.call_count, 4)
 
     def test_gemini_custom_acp_preserves_session_and_command_priority(self):
         config.set_wake_mode("gemini", "acp")

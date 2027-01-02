@@ -18,8 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import bound_session as bound_session_mod, config as cfg_mod, receipt as receipt_mod, terminal_bg
-from . import opencode_watch
+from . import bound_session as bound_session_mod, config as cfg_mod, receipt as receipt_mod, terminal_bg, terminal_session
+from . import claude_peer, opencode_watch
 from .protocol import Observation, digest
 
 _DELIVERY_HOOKS_TLS = threading.local()
@@ -2117,7 +2117,7 @@ class ClaudeTargetAdapter(TargetAdapter):
 
     @staticmethod
     def projects_dir() -> Path:
-        return Path(os.environ.get("CLAUDE_PROJECTS_DIR") or Path.home() / ".claude/projects").expanduser().resolve()
+        return Path(os.environ.get("CLAUDE_PROJECTS_DIR") or terminal_session._claude_dir() / "projects").expanduser().resolve()
 
     def _session_path(self, session: str) -> Path:
         root = self.projects_dir()
@@ -2146,6 +2146,8 @@ class ClaudeTargetAdapter(TargetAdapter):
 
     @staticmethod
     def _extract_text(row: dict[str, Any], expected_role: str) -> Optional[tuple[str, bool]]:
+        if row.get("type") == "api-request-blob":
+            return None
         msg = row.get("message") if isinstance(row.get("message"), dict) else row
         role = msg.get("role") or row.get("type")
         if role != expected_role:
@@ -2168,7 +2170,7 @@ class ClaudeTargetAdapter(TargetAdapter):
         rows = self._read_lines(path)
         return {"line": rows[-1][0] if rows else 0, "jsonl": str(path)}
 
-    def bind(self, task: dict[str, Any]) -> dict[str, Any]:
+    def bind(self, task: dict[str, Any], *, _snapshot: Optional[list] = None) -> dict[str, Any]:
         path = Path(task["baseline"]["jsonl"])
         after = task["baseline"]["line"]
         marker = task["marker"].strip()
@@ -2176,9 +2178,31 @@ class ClaudeTargetAdapter(TargetAdapter):
         target_session = str(task.get("targetSession") or "").strip()
         if target_session and path.name != f"{target_session}.jsonl":
             raise ValueError("claude_session_path_mismatch")
+        delivery = task.get("dispatchDelivery") or {}
+        if delivery.get("via") == claude_peer.CHANNEL:
+            baseline = delivery.get("receiptBaseline") or {}
+            proof = baseline.get("baseline") or {}
+            if (not baseline.get("claudePeerSender") or baseline.get("session") != target_session
+                    or not baseline.get("storeFingerprint") or delivery.get("receiptVerified") is not True
+                    or baseline.get("claudePeerClaim") != delivery.get("receiptId")
+                    or proof.get("jsonl") != str(path) or proof.get("line", -1) < after
+                    or delivery.get("expectedSha256") != expected or delivery.get("submitObserved") is not True):
+                raise ValueError("claude_peer_proof_missing")
+            scan = receipt_mod.find_authoritative_matches(
+                "claude", target_session, baseline, "", sys.modules[__name__], expected_sha=expected,
+                _claude_snapshot=_snapshot,
+            )
+            anchors = scan.get("anchors") or []
+            if (len(anchors) != 1 or delivery.get("receiptAnchor") != anchors[0]
+                    or not receipt_mod.anchor_uncontested(
+                        cfg_mod.home_root(), "claude", delivery["receiptId"], target_session, expected,
+                        baseline, scan, require_owner=True,
+                    )):
+                raise ValueError("missing_or_ambiguous_dispatch")
+            return {"anchor": anchors[0], "jsonl": str(path), "via": claude_peer.CHANNEL}
         matches: list[int] = []
         for line_no, obj in self._read_lines(path):
-            if line_no <= after:
+            if line_no <= after or obj.get("turnOrigin") == "peer":
                 continue
             extracted = self._extract_text(obj, "user")
             if extracted and not extracted[1]:
@@ -2228,6 +2252,8 @@ class ClaudeTargetAdapter(TargetAdapter):
         final_line: Optional[int] = None
         final_text = ""
 
+        if task["binding"].get("via") == claude_peer.CHANNEL:
+            return self._observe_peer(task, rows)
         for line_no, obj in rows:
             if line_no == anchor:
                 extracted = self._extract_text(obj, "user")
@@ -2261,6 +2287,43 @@ class ClaudeTargetAdapter(TargetAdapter):
         if final_line is not None:
             return Observation("stop", final_line, final_text)
         return Observation("working" if saw_activity else "pending", last_line)
+
+    def _observe_peer(self, task: dict[str, Any], rows: list) -> Observation:
+        """仅沿本轮消息的父链跟踪。工具调用和中间文字不算终答。"""
+        anchor = task["binding"]["anchor"]
+        try:
+            if self.bind(task, _snapshot=rows) != task["binding"]:
+                return Observation("interrupted", anchor)
+        except (OSError, ValueError):
+            return Observation("interrupted", anchor)
+        if task["binding"]["jsonl"] != task["baseline"]["jsonl"]:
+            return Observation("interrupted", anchor)
+        parent = None
+        last = anchor
+        for line, row in rows:
+            if line < anchor or row.get("sessionId") != task["targetSession"] or row.get("isSidechain"):
+                continue
+            if line == anchor:
+                parent = row.get("uuid")
+                continue
+            kind = row.get("type")
+            if kind == "user":
+                msg = row.get("message") or {}
+                blocks = msg.get("content") if isinstance(msg, dict) else None
+                if not (isinstance(blocks, list) and blocks and all(
+                        isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)):
+                    return Observation("interrupted", anchor)
+            if not parent or row.get("parentUuid") != parent or not row.get("uuid"):
+                continue
+            parent = row["uuid"]
+            last = line
+            if kind == "assistant":
+                msg = row.get("message") or {}
+                extracted = self._extract_text(row, "assistant")
+                if (extracted and extracted[0] and not extracted[1] and isinstance(msg, dict)
+                        and msg.get("stop_reason") in ("end_turn", "stop_sequence")):
+                    return Observation("stop", line, extracted[0])
+        return Observation("working" if last > anchor else "pending", last)
 
     def watch_paths(self, task: dict[str, Any]) -> list[Path]:
         path = Path(task["binding"]["jsonl"])
@@ -3478,6 +3541,9 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
         # 两阶段写边界：在任何可能改变宿主状态的写/提交调用前，原子校验取消与截止时间并持久化在途证明（同时覆盖 32-hex 派单与 send-* 单向消息）。
         cand_token = uuid.uuid4().hex
         cand_attempt_id = f"att-{uuid.uuid4().hex[:12]}"
+        if wake_channel == claude_peer.CHANNEL:
+            baseline_info["claudePeerAttempt"] = cand_attempt_id
+            baseline_info["claudePeerClaim"] = claim_id
         cand_proof_file: Optional[str] = None
         if (composer_channel or wake_channel == AGY_SIDECAR) and _PERSIST_RECORD_ID_RE.fullmatch(persist_record_id):
             cand_dir_p = cfg_mod.home_root() / "dispatches" / persist_record_id
@@ -3611,6 +3677,8 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
             task.pop("fallbackNotificationId", None)
         if attach_baseline and st in ("submitted_unconfirmed", "unsubmitted_residue") and baseline_info.get("available"):
             out["receiptBaseline"] = baseline_info
+        if out.get("wakeChannel") == claude_peer.CHANNEL and st == "submitted_unconfirmed":
+            out["lastInFlightAttemptId"] = current_attempt_id
         if st == "submitted_unconfirmed" and current_submit_proof_file:
             out["submitProofFile"] = current_submit_proof_file
             if current_attempt_id:
@@ -3760,54 +3828,86 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
             attach_baseline=False,
         )
 
-    if mode == "codex_queue":
+    def _codex_queue(*, app: str = "", driver: str = "") -> Optional[dict[str, Any]]:
+        """TUI 只给已核实为所选终端的原进程入队。只有 CLI 可在无活动写者时恢复历史。"""
+        channel = "tui_codex_queue" if driver else "codex_queue"
+
+        def blocked(reason: str) -> dict[str, Any]:
+            return _finalize(
+                {"status": "not_queued", "wakeChannel": channel, "issue": reason, "detail": reason},
+                delivery_state="deferred", receipt_detail=reason, confirmed_not_sent=True,
+            )
+
+        def inspect_writer() -> tuple[str, Optional[terminal_session.CodexWriter]]:
+            return terminal_session.codex_writer(
+                CodexTargetAdapter.codex_home(), caller_session,
+                str((baseline_info.get("baseline") or {}).get("rollout") or ""),
+            )
+
+        state, writer = inspect_writer()
+        if driver and writer and writer.driver != driver:
+            return blocked("codex_terminal_mismatch")
+        if driver and not writer:
+            return blocked("codex_writer_unverified") if state == "active" else None
         exe = find_wake_cli("codex")
         if not exe:
-            return _finalize(
-                {"status": "not_queued", "wakeChannel": "codex_queue", "issue": "missing_codex"},
-                delivery_state="deferred",
-                receipt_detail="missing_codex",
-                auto_resend=True,
-            )
+            return None if driver else blocked("missing_codex")
+        if state == "unknown":
+            return blocked("codex_writer_unknown")
+        restore = not driver and state == "inactive"
+        if restore:
+            try:
+                if _run([exe, "app-server", "daemon", "start"], timeout=20).returncode != 0:
+                    return blocked("daemon_unavailable")
+            except (OSError, subprocess.TimeoutExpired):
+                return blocked("daemon_unavailable")
+        aborted = _mark_sending(channel, composer_channel=False)
+        if aborted is not None:
+            return aborted
+        if inspect_writer() != (state, writer):
+            return blocked("codex_writer_changed")
+        stopped = _check_can_continue_before_action(channel)
+        if stopped is not None:
+            return _finalize(stopped, delivery_state=stopped["deliveryState"], auto_resend=False,
+                             confirmed_not_sent=True)
+        cmd = [exe, "queue", "--thread", caller_session, "--message", message]
+        if restore:
+            cmd.append("--resume")
         try:
-            if _run([exe, "app-server", "daemon", "start"], timeout=20).returncode != 0:
-                return _finalize(
-                    {"status": "not_queued", "wakeChannel": "codex_queue", "issue": "daemon_unavailable"},
-                    delivery_state="deferred",
-                    receipt_detail="daemon_unavailable",
-                    auto_resend=True,
-                )
-            aborted_cq = _mark_sending("codex_queue", composer_channel=False)
-            if aborted_cq is not None:
-                return aborted_cq
-            res = _run([exe, "queue", "--thread", caller_session, "--message", message, "--resume"], timeout=30)
-        except subprocess.TimeoutExpired:
+            res = _run(cmd, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            reason = "codex_queue_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "codex_queue_failed"
             return _finalize(
-                {"status": "unknown", "wakeChannel": "codex_queue", "issue": "codex_queue_timeout"},
-                delivery_state="submitted_unconfirmed",
-                receipt_detail="codex_queue_timeout",
-                auto_resend=False,
+                {"status": "unknown", "wakeChannel": channel, "issue": reason},
+                delivery_state="submitted_unconfirmed", receipt_detail=reason, auto_resend=False,
             )
         output = res.stdout + "\n" + res.stderr
         matches = CODEX_QUEUE_RE.findall(output)
-        if len(matches) != 1 or matches[0][1] != caller_session:
+        try:
+            if len(matches) != 1 or matches[0][1] != caller_session or res.returncode:
+                raise ValueError
+            queue_id = str(uuid.UUID(matches[0][0]))
+        except ValueError:
             return _finalize(
-                {"status": "unknown", "wakeChannel": "codex_queue", "issue": "ambiguous_receipt"},
-                delivery_state="submitted_unconfirmed",
-                receipt_detail="ambiguous_receipt",
-                auto_resend=False,
+                {"status": "unknown", "wakeChannel": channel, "issue": "ambiguous_receipt"},
+                delivery_state="submitted_unconfirmed", receipt_detail="ambiguous_receipt", auto_resend=False,
             )
-        queue_id = str(uuid.UUID(matches[0][0]))
         resume = (
+            "not_requested" if not restore else
             "active_writer" if "active writer" in output.lower()
-            else "unconfirmed" if (res.returncode or res.stderr.strip() or "could not resume" in output.lower())
+            else "unconfirmed" if (res.stderr.strip() or "could not resume" in output.lower())
             else "requested"
         )
-        return _finalize(
-            {"status": "queued", "wakeChannel": "codex_queue", "queueId": queue_id, "resume": resume},
-            check_authoritative=True,
-            queued=True,
-        )
+        result = {
+            "status": "queued", "wakeChannel": channel, "queueId": queue_id,
+            "resume": resume, "terminalVisibilityVerified": False,
+        }
+        if driver:
+            result["app"] = app
+        return _finalize(result, check_authoritative=True, queued=True)
+
+    if mode == "codex_queue":
+        return _codex_queue()
 
     if mode == "cli":
         if caller_agent == "agy":
@@ -3852,9 +3952,21 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                     receipt_detail="missing_claude",
                     auto_resend=True,
                 )
+            reason = terminal_session.claude_resume_guard(caller_session)
+            if reason:
+                return _finalize(
+                    {"status": "not_queued", "wakeChannel": "claude_cli", "issue": reason, "detail": reason},
+                    delivery_state="deferred", receipt_detail=reason, auto_resend=False, confirmed_not_sent=True,
+                )
             aborted_cc = _mark_sending("claude_cli", composer_channel=False)
             if aborted_cc is not None:
                 return aborted_cc
+            reason = terminal_session.claude_resume_guard(caller_session)
+            if reason:
+                return _finalize(
+                    {"status": "not_queued", "wakeChannel": "claude_cli", "issue": reason, "detail": reason},
+                    delivery_state="deferred", receipt_detail=reason, auto_resend=False, confirmed_not_sent=True,
+                )
             try:
                 res = _run([exe, "--resume", caller_session, "-p", message], timeout=60)
             except subprocess.TimeoutExpired:
@@ -3970,7 +4082,52 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                 or str(task.get("callerTty") or "").strip()
             )
             term_driver = terminal_bg.normalize_terminal_driver(app_name)
-            if has_term_locator and term_driver in ("wezterm", "iterm2", "ghostty", "terminal"):
+            if not has_term_locator and caller_agent == "claude" and term_driver != "unknown":
+                def peer_blocked(reason: str) -> dict[str, Any]:
+                    return _finalize(
+                        {"status": "not_queued", "wakeChannel": claude_peer.CHANNEL, "detail": reason, "issue": reason},
+                        delivery_state="deferred", receipt_detail=reason, confirmed_not_sent=True, auto_resend=False,
+                    )
+                try:
+                    peer = claude_peer.locate(caller_session, term_driver)
+                except ValueError as exc:
+                    return peer_blocked(str(exc))
+                if peer is not None:
+                    if not baseline_info.get("storeFingerprint"):
+                        return peer_blocked("claude_store_unverified")
+                    baseline_info["claudePeerSender"] = os.getpid()
+                    aborted = _mark_sending(claude_peer.CHANNEL)
+                    if aborted is not None:
+                        return aborted
+                    try:
+                        conn = claude_peer.connect(peer, caller_session, term_driver)
+                    except (ValueError, OSError):
+                        return peer_blocked("claude_peer_changed")
+                    with conn:
+                        stopped = _check_can_continue_before_action(claude_peer.CHANNEL)
+                        if stopped is not None:
+                            return _finalize(stopped, delivery_state=stopped["deliveryState"],
+                                             auto_resend=False, confirmed_not_sent=True)
+                        try:
+                            claude_peer.write(conn, message)
+                        except (OSError, UnicodeError):
+                            return _finalize(
+                                {"status": "unknown", "wakeChannel": claude_peer.CHANNEL,
+                                 "issue": "claude_peer_write_uncertain"},
+                                delivery_state="submitted_unconfirmed", receipt_detail="claude_peer_write_uncertain",
+                                auto_resend=False,
+                            )
+                    return _finalize(
+                        {"status": "queued", "wakeChannel": claude_peer.CHANNEL, "app": app_name,
+                         "matchReason": "matched_session", "terminalVisibilityVerified": False},
+                        check_authoritative=True, queued=True,
+                    )
+            if not has_term_locator and caller_agent == "codex" and term_driver != "unknown":
+                native = _codex_queue(app=app_name, driver=term_driver)
+                if native is not None:
+                    return native
+            discover = caller_agent in {"codex", "claude"} and term_driver in ("wezterm", "iterm2", "terminal")
+            if discover or (has_term_locator and term_driver in ("wezterm", "iterm2", "ghostty", "terminal")):
                 aborted_tb = _mark_sending(f"tui_bg_{term_driver}", composer_channel=False)
                 if aborted_tb is not None:
                     return aborted_tb
@@ -3983,6 +4140,9 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                         "app": app_name,
                         "detail": str(bg_term.get("detail") or "terminal_bg_sent"),
                     }
+                    if bg_term.get("matchReason") == "matched_session":
+                        out_term["matchReason"] = "matched_session"
+                    out_term["terminalVisibilityVerified"] = False
                     if bg_term.get("paneId"):
                         out_term["paneId"] = bg_term["paneId"]
                     return _finalize(out_term, check_authoritative=True, queued=False)
@@ -4072,16 +4232,19 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                     confirmed_not_sent=True,
                 )
             # 未指定精确窗格/窗口定位时，绝不往用户当前活跃终端盲目粘贴，改为安全系统通知
-            ok_n = _notify_fallback_clean("tui_requires_window_filter_for_paste", app_name, sess_tag=session_tag)
+            reason = ("terminal_bg_unsupported_host" if term_driver in {"wave", "warp"}
+                      else "terminal_state_unverifiable" if term_driver == "ghostty"
+                      else "tui_requires_window_filter_for_paste")
+            ok_n = _notify_fallback_clean(reason, app_name, sess_tag=session_tag)
             return _finalize(
                 {
                     "status": "notified" if ok_n else "not_queued",
                     "wakeChannel": "tui_terminal_safe_notify",
                     "app": app_name,
-                    "detail": "tui_requires_window_filter_for_paste" if ok_n else "notification_failed",
+                    "detail": reason if ok_n else "notification_failed",
                 },
                 delivery_state="notified" if ok_n else "deferred",
-                receipt_detail="tui_requires_window_filter_for_paste" if ok_n else "notification_failed",
+                receipt_detail=reason if ok_n else "notification_failed",
                 auto_resend=True,
                 confirmed_not_sent=True,
             )

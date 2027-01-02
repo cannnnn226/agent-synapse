@@ -12,7 +12,7 @@
    - 最后一行提示符后存在任何非空文字，或提示符之后出现任何非空续行（含空首行多行草稿），均判 terminal_draft_not_empty。
 4. 写正文前复核窗格列表、标题、TTY、前台进程与草稿；发回车前再核对目标和输入内容；不满足则中止不发回车。
 5. Ghostty.sdef 虽具备 tty 与 pid，但缺乏屏幕缓冲与草稿查询依据，继续安全拒绝（terminal_state_unverifiable）；
-   Wave / Warp 无原生窗格 IPC，明确返回 terminal_bg_unsupported_host。
+   Wave / Warp 普通窗格没有可核验的后台驱动，原进程通道由适配器单独判断。
 """
 from __future__ import annotations
 
@@ -26,12 +26,14 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
+from . import terminal_session
+
 SHELL_PROCESS_NAMES = {
     "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "login", "-zsh", "-bash", "-sh", "-fish",
 }
 
 AGENT_EXACT_NAMES: dict[str, set[str]] = {
-    "claude": {"claude", "claude-code", "claude_mock_reader.py"},
+    "claude": {"claude", "claude.exe", "claude-code", "claude_mock_reader.py"},
     "codex": {"codex"},
     "opencode": {"opencode"},
     "gemini": {"gemini"},
@@ -152,7 +154,7 @@ def _list_tty_processes_detailed(tty_name: str) -> list[dict[str, Any]]:
         return []
     short_tty = tty[5:] if tty.startswith("/dev/") else tty
     try:
-        res = _run_cmd(["/bin/ps", "-t", short_tty, "-o", "pid=,stat=,comm=,args="], timeout=4)
+        res = _run_cmd(["/bin/ps", "-t", short_tty, "-o", "pid=,stat=,ucomm=,lstart="], timeout=4)
         if res.returncode != 0:
             return []
         rows = res.stdout.decode("utf-8").split("\n")
@@ -168,7 +170,7 @@ def _list_tty_processes_detailed(tty_name: str) -> list[dict[str, Any]]:
         pid, stat, comm = int(parts[0]), parts[1], parts[2]
         foreground = "+" in stat
         out.append({
-            "pid": pid, "stat": stat, "foreground": foreground, "comm": comm,
+            "pid": pid, "started": parts[3] if len(parts) > 3 else "", "stat": stat, "foreground": foreground, "comm": comm,
             "argv": _read_proc_argv_macos(pid) if foreground else None,
         })
     return out
@@ -176,6 +178,9 @@ def _list_tty_processes_detailed(tty_name: str) -> list[dict[str, Any]]:
 
 def _extract_session_ids_from_argv(argv: list[str]) -> tuple[list[str], bool]:
     """从保留精确参数边界的内核 argv 解析显式会话参数（仅在独立 `--` 元素处停止）。"""
+    if argv and Path(argv[0]).name == "codex":
+        interactive, sid = terminal_session.codex_tui_args(argv)
+        return ([sid] if sid else []), not interactive
     found: list[str] = []
     i = 1  # 跳过 argv[0]
     while i < len(argv):
@@ -242,6 +247,7 @@ def verify_pane_process_state(
     tty_name: str = "",
     is_at_shell_prompt: Optional[bool] = None,
     allowed_processes: Optional[list[str]] = None,
+    owner: Optional[list[tuple[int, str]]] = None,
 ) -> tuple[bool, str]:
     """校验窗格当前前台进程组（`+`）归属与唯一会话绑定。"""
     if is_at_shell_prompt is True:
@@ -266,13 +272,15 @@ def verify_pane_process_state(
     if active_bases and active_bases.issubset(SHELL_PROCESS_NAMES):
         return False, "plain_shell_not_agent"
 
+    if any(str(row.get("stat", "")).startswith(("Z", "T")) for row in fg_rows):
+        return False, "target_process_exited"
     matched_agent_rows: list[dict[str, Any]] = []
     for row in fg_rows:
         if not row.get("argv"):
             return False, "session_binding_unverifiable"
         if _is_agent_process_entry(row["comm"], row["argv"], caller_agent):
             matched_agent_rows.append(row)
-        elif allowed_processes:
+        elif allowed_processes and caller_agent not in {"claude", "codex"}:
             base_c = _base_proc_name(row["comm"])
             if base_c not in SHELL_PROCESS_NAMES:
                 allowed_low = {a.strip().lower() for a in allowed_processes if str(a).strip()}
@@ -284,9 +292,30 @@ def verify_pane_process_state(
 
     wanted_session = (caller_session or "").strip()
     if wanted_session:
+        if caller_agent in {"claude", "codex"} and len(matched_agent_rows) != 1:
+            return False, "session_binding_unverifiable"
         observed_sessions: set[str] = set()
         for row in matched_agent_rows:
-            ids, conflict = _extract_session_ids_from_argv(row["argv"])
+            argv = row["argv"]
+            ids, conflict = _extract_session_ids_from_argv(argv)
+            pid = int(row.get("pid") or 0)
+            if caller_agent == "claude":
+                flags = {a.partition("=")[0] for a in argv[1:argv.index("--") if "--" in argv else None]}
+                if flags.intersection({"--fork-session", "-p", "--print", "--bg", "--background",
+                                       "--continue", "-c", "--remote-control", "--resume-session-at",
+                                       "--thread", "--thread-id", "--conversation", "--conversation-id", "--session"}):
+                    return False, "session_binding_unverifiable"
+                if pid and Path(argv[0]).name in {"claude", "claude-code", "claude.exe"}:
+                    try:
+                        current, kind = terminal_session.claude_registration(pid)
+                    except (ValueError, OSError):
+                        return False, "session_binding_unverifiable"
+                    if current:
+                        if kind != "interactive" or (ids and ids != [current]):
+                            return False, "session_binding_unverifiable"
+                        ids = [current]
+            if owner is not None:
+                owner.append((pid, str(row.get("started") or "")))
             if conflict or not ids:
                 return False, "session_binding_unverifiable"
             observed_sessions.update(ids)
@@ -365,6 +394,7 @@ def _verify_post_payload_screen(
 
 def _extract_locators(task: dict[str, Any]) -> dict[str, Any]:
     return {
+        "agent": str(task.get("callerAgent") or "").strip(),
         "pane_id": str(task.get("callerPane") or "").strip(),
         "tab_id": str(task.get("callerTab") or "").strip(),
         "tty": str(task.get("callerTty") or "").strip(),
@@ -374,6 +404,10 @@ def _extract_locators(task: dict[str, Any]) -> dict[str, Any]:
         "wezterm_socket": str(task.get("weztermSocket") or os.environ.get("WEZTERM_UNIX_SOCKET") or "").strip(),
         "wezterm_config": str(task.get("weztermConfig") or os.environ.get("SYNAPSE_WEZTERM_CONFIG") or "").strip(),
     }
+
+
+def _can_discover(loc: dict[str, Any]) -> bool:
+    return loc.get("agent") in {"claude", "codex"} and bool(loc.get("session"))
 
 
 def _select_unique_pane(
@@ -390,7 +424,8 @@ def _select_unique_pane(
     window = loc["window"]
     tab_id = loc["tab_id"]
 
-    if not pane_id and not tty and not window:
+    by_session = not (pane_id or tty or window)
+    if by_session and not _can_discover(loc):
         return None, "missing_terminal_locator"
 
     candidates = list(panes)
@@ -419,9 +454,31 @@ def _select_unique_pane(
         if not candidates:
             return None, "window_title_not_matched"
 
-    if len(candidates) > 1:
+    if not by_session and len(candidates) > 1:
         return None, "ambiguous_terminal_pane"
-    return candidates[0], "matched_unique_pane"
+    matched = []
+    reason = "pane_not_found"
+    for row in candidates:
+        owner: list[tuple[int, str]] = []
+        ok, reason = verify_pane_process_state(
+            caller_agent=loc["agent"], caller_session=loc["session"],
+            tty_name=str(row.get(tty_key) or "").strip(),
+            foreground_process=str(row.get("foreground_process_name") or ""),
+            is_at_shell_prompt=row.get("is_at_shell_prompt"),
+            allowed_processes=loc["allowed_processes"], owner=owner,
+        )
+        if ok:
+            if by_session and (len(owner) != 1 or not owner[0][0]):
+                return None, "session_binding_unverifiable"
+            matched.append(dict(row, _owner=owner))
+        elif by_session and reason in {"session_binding_unverifiable", "target_process_exited"}:
+            # 未能枚举前台身份的窗格可能也是目标。不能据其余窗格断言唯一。
+            return None, reason
+    if not matched:
+        return None, reason
+    if len(matched) != 1:
+        return None, "ambiguous_terminal_pane"
+    return matched[0], "matched_session" if by_session else "matched_unique_pane"
 
 
 def _list_wezterm_panes(base_cmd: list[str], env: dict[str, str]) -> tuple[Optional[list[dict[str, Any]]], str]:
@@ -463,9 +520,6 @@ def _send_wezterm(task: dict[str, Any], message: str) -> dict[str, Any]:
         base_cmd += ["--config-file", loc["wezterm_config"]]
     base_cmd += ["cli", "--prefer-mux", "--no-auto-start"]
 
-    caller_agent = str(task.get("callerAgent") or "")
-    caller_session = loc["session"]
-
     def _resolve_and_verify_pane(expected: Optional[dict[str, Any]] = None) -> tuple[Optional[dict[str, Any]], str]:
         panes, list_err = _list_wezterm_panes(base_cmd, env)
         if panes is None:
@@ -477,20 +531,11 @@ def _send_wezterm(task: dict[str, Any], message: str) -> dict[str, Any]:
         if pane.get("pane_id") is None or not tty_s:
             return None, "terminal_state_unverifiable"
         if expected is not None:
-            identity = ("pane_id", "tty_name", "tab_id", "window_id")
+            identity = ("pane_id", "tty_name", "tab_id", "window_id", "_owner")
             if any(pane.get(k) != expected.get(k) for k in identity):
                 return None, "stale_pane_id"
             if pane.get("title") != expected.get("title"):
                 return None, "window_title_not_matched"
-        ok_p, p_reason = verify_pane_process_state(
-            caller_agent=caller_agent,
-            caller_session=caller_session,
-            foreground_process=str(pane.get("foreground_process_name") or ""),
-            tty_name=tty_s,
-            allowed_processes=loc["allowed_processes"],
-        )
-        if not ok_p:
-            return None, p_reason
         return pane, m_reason
 
     pane, err1 = _resolve_and_verify_pane()
@@ -550,7 +595,7 @@ def _send_wezterm(task: dict[str, Any], message: str) -> dict[str, Any]:
 
 def _send_iterm2(task: dict[str, Any], message: str) -> dict[str, Any]:
     loc = _extract_locators(task)
-    if not loc["pane_id"] and not loc["tty"] and not loc["window"]:
+    if not _can_discover(loc) and not loc["pane_id"] and not loc["tty"] and not loc["window"]:
         return {"ok": False, "driver": "iterm2", "detail": "missing_terminal_locator", "safetyBlock": True}
 
     jxa_list = r'''
@@ -608,19 +653,10 @@ def _send_iterm2(task: dict[str, Any], message: str) -> dict[str, Any]:
                 or not isinstance(pane.get("is_at_shell_prompt"), bool)):
             return None, "terminal_state_unverifiable"
         if expected is not None:
-            if any(pane[k] != expected[k] for k in identity):
+            if any(pane[k] != expected[k] for k in (*identity, "_owner")):
                 return None, "stale_pane_id"
             if pane.get("title") != expected.get("title"):
                 return None, "window_title_not_matched"
-        ok, why = verify_pane_process_state(
-            caller_agent=str(task.get("callerAgent") or ""),
-            caller_session=loc["session"],
-            tty_name=pane["tty_name"],
-            is_at_shell_prompt=pane.get("is_at_shell_prompt"),
-            allowed_processes=loc["allowed_processes"],
-        )
-        if not ok:
-            return None, why
         return pane, reason
 
     # 分开写正文和回车，才能在两次写之间再次核验内核 argv。每次 JXA 写前还要
@@ -730,7 +766,7 @@ def _send_ghostty(task: dict[str, Any], message: str) -> dict[str, Any]:
 
 def _send_apple_terminal(task: dict[str, Any], message: str) -> dict[str, Any]:
     loc = _extract_locators(task)
-    if not loc["pane_id"] and not loc["tty"] and not loc["window"]:
+    if not _can_discover(loc) and not loc["pane_id"] and not loc["tty"] and not loc["window"]:
         return {"ok": False, "driver": "terminal", "detail": "missing_terminal_locator", "safetyBlock": True}
 
     jxa_list = r'''
@@ -772,7 +808,7 @@ def _send_apple_terminal(task: dict[str, Any], message: str) -> dict[str, Any]:
 
     try:
         panes = json.loads(res.stdout.decode("utf-8", "ignore") or "[]")
-        if not isinstance(panes, list):
+        if not isinstance(panes, list) or not all(isinstance(x, dict) for x in panes):
             return {"ok": False, "driver": "terminal", "detail": "terminal_state_unverifiable", "safetyBlock": True}
     except json.JSONDecodeError:
         return {"ok": False, "driver": "terminal", "detail": "terminal_state_unverifiable", "safetyBlock": True}
@@ -784,16 +820,6 @@ def _send_apple_terminal(task: dict[str, Any], message: str) -> dict[str, Any]:
     target_tty = str(pane["tty_name"])
     if not pane.get("busy"):
         return {"ok": False, "driver": "terminal", "detail": "plain_shell_not_agent", "paneId": target_tty, "safetyBlock": True}
-
-    ok_proc, proc_reason = verify_pane_process_state(
-        caller_agent=str(task.get("callerAgent") or ""),
-        caller_session=loc["session"],
-        processes=pane.get("processes") if isinstance(pane.get("processes"), list) else None,
-        tty_name=target_tty,
-        allowed_processes=loc["allowed_processes"],
-    )
-    if not ok_proc:
-        return {"ok": False, "driver": "terminal", "detail": proc_reason, "paneId": target_tty, "safetyBlock": True}
 
     tail_val = pane.get("tail")
     draft_blocked, draft_reason = has_terminal_draft(tail_val if isinstance(tail_val, str) else None)
@@ -809,12 +835,12 @@ def _send_apple_terminal(task: dict[str, Any], message: str) -> dict[str, Any]:
         return {"ok": False, "driver": "terminal", "detail": "terminal_state_unverifiable", "paneId": target_tty, "safetyBlock": True}
     try:
         panes2 = json.loads(res2.stdout.decode("utf-8", "ignore") or "[]")
-        if not isinstance(panes2, list):
+        if not isinstance(panes2, list) or not all(isinstance(x, dict) for x in panes2):
             return {"ok": False, "driver": "terminal", "detail": "terminal_state_unverifiable", "paneId": target_tty, "safetyBlock": True}
     except json.JSONDecodeError:
         return {"ok": False, "driver": "terminal", "detail": "terminal_state_unverifiable", "paneId": target_tty, "safetyBlock": True}
     pane2, match_reason2 = _select_unique_pane(panes2, loc, id_key="tty_name", tty_key="tty_name", title_keys=("title",))
-    if pane2 is None or str(pane2.get("tty_name") or "") != target_tty:
+    if pane2 is None or any(pane2.get(k) != pane.get(k) for k in ("tty_name", "tab_id", "window_id", "title", "_owner")):
         return {"ok": False, "driver": "terminal", "detail": match_reason2 if pane2 is None else "stale_pane_id", "paneId": target_tty, "safetyBlock": True}
     if not pane2.get("busy"):
         return {"ok": False, "driver": "terminal", "detail": "plain_shell_not_agent", "paneId": target_tty, "safetyBlock": True}
@@ -822,16 +848,6 @@ def _send_apple_terminal(task: dict[str, Any], message: str) -> dict[str, Any]:
     draft_blocked2, draft_reason2 = has_terminal_draft(tail_val2 if isinstance(tail_val2, str) else None)
     if draft_blocked2:
         return {"ok": False, "driver": "terminal", "detail": draft_reason2, "paneId": target_tty, "safetyBlock": True}
-    ok_proc2, proc_reason2 = verify_pane_process_state(
-        caller_agent=str(task.get("callerAgent") or ""),
-        caller_session=loc["session"],
-        processes=pane2.get("processes") if isinstance(pane2.get("processes"), list) else None,
-        tty_name=target_tty,
-        allowed_processes=loc["allowed_processes"],
-    )
-    if not ok_proc2:
-        return {"ok": False, "driver": "terminal", "detail": proc_reason2, "paneId": target_tty, "safetyBlock": True}
-
     as_write = '''
     on run argv
       set targetTty to item 1 of argv

@@ -17,6 +17,20 @@ MCP 对应 `synapse_bind_session`、`synapse_send` 和 `synapse_bound_recheck`�
 
 只有 `wakeChannel=bound_original_session`、`deliveryState=delivered_verified` 和 `receiptVerified=true` 同时成立，才能确认目标原会话唯一实收。核验会检查项目与目录、消息 ID、正文、消息列表、单条消息和收件箱。排队、请求返回成功或系统通知都不能证明实收。
 
+## 按 ID 在原服务执行一轮任务
+
+已经打开 OpenCode 终端时，用该终端连接的同一台服务登记绑定。两个客户端即使标题、项目和目录相同，也必须分别登记各自的会话 ID。若要在视图进程退出后停止投递，登记时传入可信启动器提供的 `--owner-pid`。
+
+```sh
+synapse run --to "opencode:$SESSION_ID" --prompt "$MESSAGE" --timeout 120
+```
+
+- CLI 的默认 `--transport auto` 和 MCP 的 `synapse_run` 在默认 ACP 配置下优先核对原服务。显式 `--cwd` 必须与登记目录一致。省略时沿用登记目录。缺少绑定、已撤销、服务不可用或原会话非空闲时拒绝执行。不会从标题推断目标、加载独立进程里的历史或创建新会话。
+- 强制 `cli`、`acp`、`acpx` 或指定自定义 ACP 命令时，不能代用 HTTP，也不会启动独立执行器对指定 ID 写入。仅需执行新任务时省去会话 ID。配置为 TUI 时沿用 `send` 或下方的监听流程，并核实宿主、窗口、窗格、标签和 TTY 等显式约束。未登记的定位字段不能匹配显式参数。
+- 任务正文前附有唯一的 `[synapse:<task>]` 标记。写前固定绑定版本、空闲边界和请求号。排队、响应丢失或进程中断时，仅凭原请求号和账本只读复核。超时或无法确认时不重发。取消本地任务只停止等待，原服务已经接收的请求可能继续执行。
+- `transport=opencode_http` 表示选用了原服务。`targetReceiptVerified=true` 表示已核验用户消息，`status=done` 的前台任务另外核验了本轮终答。后台回传的 `receiptVerified` 属于发起方。服务端没有逐个终端的绘制回执，因此 `targetTerminalOutputVerified=false`。单独一个 ID 不能证明某个终端仍连接着原服务。
+- 通过 `run` 取得的终答按协议任务保存，`result` 校验本地结果摘要。需要每次领取都重查实时服务时，使用下面的 `prepare`、`send`、`confirm` 和 `result` 流程。
+
 ## 未送达时怎么处理
 
 | `receiptDetail` | 处理方式 |

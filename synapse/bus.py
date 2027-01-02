@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from . import opencode_run
 from . import acp_client, adapters, agy_sidecar, bound_session, config as cfg_mod, conversations as conv_mod, protocol, receipt as receipt_mod, summary as summary_mod
 
 FINAL_STATUSES = {
@@ -74,8 +75,10 @@ def _extract_switch_audit(receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
     return {k: receipt[k] for k in _SWITCH_AUDIT_KEYS if receipt.get(k) is not None}
 
 
-def _sidecar_evidence(channel: str, source: dict[str, Any]) -> dict[str, Any]:
+def _dispatch_evidence(channel: str, source: dict[str, Any]) -> dict[str, Any]:
     # 回传会重用任务顶层的证明与基线，派单和单向恢复时需独立保留本次快照。
+    if channel == adapters.claude_peer.CHANNEL:
+        return {"receiptBaseline": source.get("receiptBaseline")}
     if channel != adapters.AGY_SIDECAR:
         return {}
     return {key: source.get(key) for key in ("submitProofFile", "lastInFlightAttemptId", "receiptBaseline")}
@@ -2293,6 +2296,29 @@ def _dismiss_record_fallback_notify_locked(rec: dict[str, Any]) -> bool:
     return False
 
 
+def _peer_submit_proof(
+    record: dict[str, Any], attempt: Optional[str], expected: Optional[str], *, wake: bool = False,
+) -> bool:
+    """断连后只读证明本次同伴写入。普通同文、别的发送进程或别的尝试均不能认领。"""
+    inf = record.get("inFlightAttempt") or {}
+    channel = inf.get("wakeChannel") or record.get("wakeChannel")
+    if channel != adapters.claude_peer.CHANNEL:
+        return False
+    baseline = inf.get("receiptBaseline") or record.get("receiptBaseline")
+    agent = inf.get("targetAgent") or record.get("callerAgent" if wake else "targetAgent") or record.get("agent")
+    session = inf.get("targetSession") or record.get("callerSession" if wake else "targetSession") or record.get("session")
+    claim = inf.get("claimId") or record.get("receiptId") or (record.get("task") if wake else record.get("lastInFlightClaimId"))
+    if (agent != "claude" or not session or not attempt or not expected or not claim
+            or not isinstance(baseline, dict) or not baseline.get("storeFingerprint")
+            or baseline.get("claudePeerAttempt") != attempt or baseline.get("claudePeerClaim") != claim
+            or not baseline.get("claudePeerSender") or baseline.get("session") != session):
+        return False
+    scan = receipt_mod.find_authoritative_matches("claude", session, baseline, "", adapters, expected_sha=expected)
+    return scan.get("count") == 1 and receipt_mod.anchor_uncontested(
+        cfg_mod.home_root(), "claude", claim, session, expected, baseline, scan,
+    )
+
+
 def _resolve_native_submit_proof_for_record(
     rec: dict[str, Any],
     *,
@@ -2303,12 +2329,16 @@ def _resolve_native_submit_proof_for_record(
     """只读核验本记录绑定尝试的 Synapse 原生提交证明文件（仅本方原子落盘证明可升级 submitObserved=True）。"""
     inf = rec.get("inFlightAttempt") if isinstance(rec.get("inFlightAttempt"), dict) else {}
     proof_path = inf.get("submitProofFile") or rec.get("submitProofFile")
-    if not isinstance(proof_path, str) or not proof_path.strip():
-        return False, None
     exp_att = attempt_id or inf.get("attemptId") or rec.get("lastInFlightAttemptId")
     exp_sha = expected_sha or inf.get("expectedSha256") or rec.get("expectedSha256") or rec.get("sha256")
     is_send = _is_send_record_id(str(rec.get("task") or ""))
     result_wake_flag = bool(rec.get("lastWakeMessage")) if is_result_wake is None else bool(is_result_wake)
+    if (inf.get("wakeChannel") or rec.get("wakeChannel")) == adapters.claude_peer.CHANNEL:
+        if _peer_submit_proof(rec, exp_att, exp_sha, wake=result_wake_flag):
+            return True, {"submitDetail": "claude_peer_observed"}
+        return False, None
+    if not isinstance(proof_path, str) or not proof_path.strip():
+        return False, None
     destination = rec.get("callerAgent") if result_wake_flag else rec.get("targetAgent")
     if (inf.get("targetAgent") or destination) == "codex":
         directory = dispatches_root() / str(rec.get("task") or "")
@@ -3042,7 +3072,8 @@ def _converge_crashed_inflight_locked(
         and target_agent
         and target_session
         and (explicit_submit_obs or (
-            wake_ch != adapters.AGY_SIDECAR and not (target_agent == "codex" and composer_ch)
+            wake_ch not in (adapters.AGY_SIDECAR, adapters.claude_peer.CHANNEL)
+            and not (target_agent == "codex" and composer_ch)
             and (bool(inf) or rec.get("submitObserved") is not False)
         ))
     )
@@ -3106,7 +3137,7 @@ def _converge_crashed_inflight_locked(
                 "composerChannel": composer_ch,
                 "recoveredFromCrash": True,
                 "at": now,
-                **_sidecar_evidence(wake_ch, rec),
+                **_dispatch_evidence(wake_ch, rec),
                 **native_proof_audit,
             }
             rec["waitEndedAt"] = rec.get("waitEndedAt") or now_f
@@ -3192,7 +3223,7 @@ def _converge_crashed_inflight_locked(
             "submitObserved": True,
             "wakeChannel": wake_ch,
             "autoResendAllowed": False,
-            **_sidecar_evidence(wake_ch, rec),
+            **_dispatch_evidence(wake_ch, rec),
             **adapters.readback_failure_fields(rec),
         }
         _save_one_way_receipt(desc_rec, "", rec_receipt)
@@ -3297,7 +3328,7 @@ def _converge_crashed_inflight_locked(
                 "expectedSha256": expected_sha,
                 "submitObserved": persisted_submit_obs,
                 "wakeChannel": wake_ch,
-                **_sidecar_evidence(wake_ch, rec),
+                **_dispatch_evidence(wake_ch, rec),
                 **adapters.readback_failure_fields(rec),
             },
         )
@@ -3609,7 +3640,7 @@ def _poll_delivery_wait_step_under_attempt_lock(record_id: str, tdir: Path) -> d
                     "recoveredFromWait": True,
                     "waitAttempts": rec.get("waitAttempts"),
                     "at": int(done_ts),
-                    **_sidecar_evidence(ch, receipt),
+                    **_dispatch_evidence(ch, receipt),
                     **_extract_switch_audit(receipt),
                 }
                 rec["waitEndedAt"] = round(done_ts, 3)
@@ -4629,7 +4660,7 @@ def send_message(
                                         "expectedSha256": receipt.get("expectedSha256"),
                                         "composerChannel": ch.startswith("app"),
                                         "at": int(time.time()),
-                                        **_sidecar_evidence(ch, receipt),
+                                        **_dispatch_evidence(ch, receipt),
                                     }
                                     save_task(
                                         trec_post,
@@ -5493,7 +5524,7 @@ def _maybe_record_prepared_dispatch_delivery(
                     "expectedSha256": receipt.get("expectedSha256"),
                     "composerChannel": ch.startswith("app"),
                     "at": int(time.time()),
-                    **_sidecar_evidence(ch, receipt),
+                    **_dispatch_evidence(ch, receipt),
                     **_extract_switch_audit(receipt),
                 }
                 trec["updatedAt"] = int(time.time())
@@ -5616,7 +5647,10 @@ def _recheck_one_way(key: str, *, caller_check: Optional[tuple[str, str]] = None
         if saved.get("submitObserved") is False and not is_sidecar:
             # 超时、写中止或答复丢失时，仅当存在本方原生原子落盘且校验通过的提交归属证明（attemptId + SHA-256 + 有效提交 detail）
             # 才升级 submitObserved=True 并进入只读权威实收核验；无本方提交证明绝不按裸同文认领外部事件。
-            if is_codex_app:
+            if saved.get("wakeChannel") == adapters.claude_peer.CHANNEL:
+                proof_ok_ow = _peer_submit_proof(saved, saved.get("lastInFlightAttemptId"), saved["expectedSha256"])
+                proof_obj_ow = {"submitDetail": "claude_peer_observed"}
+            elif is_codex_app:
                 proof_obj_ow = receipt_mod.verified_codex_submit_proof(
                     adapters, proof_file, proof_attempt, saved["expectedSha256"],
                 )
@@ -6882,6 +6916,8 @@ def _parse_protocol_target(spec: str) -> tuple[str, str]:
         sess = sess.strip()
         if not re.fullmatch(r"[a-z0-9_-]{1,32}", agent):
             raise ValueError("invalid_target_agent")
+        if agent in {"opencode", "gemini", "claude", "codex"} and not sess:
+            raise ValueError("invalid_session")
         return agent, sess
     agent = raw.lower()
     if not re.fullmatch(r"[a-z0-9_-]{1,32}", agent):
@@ -6959,6 +6995,16 @@ def run_protocol_worker(key: str) -> dict[str, Any]:
                     routePolicy=w_pol,
                 )
                 return public_view(load_task(key))
+            bound_run = task["targetAgent"] == "opencode" and bool(task.get("targetSession"))
+            if bound_run:
+                try:
+                    pinned = opencode_run.plan(task["targetSession"], w_pol, w_cfg, task.get("acpCommand"), task.get("cwd"))
+                    if task.get("targetBindingId") != pinned["targetBindingId"]:
+                        raise ValueError("binding_revoked")
+                except ValueError as exc:
+                    task.update(opencode_run.reject(str(exc), w_pol["effectiveMode"]))
+                    _record_barrier_member_and_maybe_wake(task, member_status="error")
+                    return public_view(task)
             save_task(task, "working", startedWorkingAt=int(time.time()), pid=os.getpid(), **extra_proc)
 
         def mark_working() -> None:
@@ -6967,18 +7013,32 @@ def run_protocol_worker(key: str) -> dict[str, Any]:
                 if rec["status"] in {"prepared", "starting", "watching"}:
                     save_task(rec, "working", startedWorkingAt=int(time.time()), pid=os.getpid())
 
-        res = acp_client.execute_protocol_prompt(
-            agent=task["targetAgent"],
-            prompt=task["prompt"],
-            # 保留建单时的 requestedTransport 供恢复核对，执行只用本次复核的结果。
-            transport=w_pol["effectiveMode"],
-            allow_acpx=w_pol["requestedTransport"] == "auto" and w_pol["effectiveMode"] == "acp",
-            acp_cmd=task.get("acpCommand"),
-            cwd=task.get("cwd"),
-            session_id=task.get("targetSession") or None,
-            timeout=float(task.get("timeout", 180.0)),
-            on_working=mark_working,
-        )
+        if bound_run:
+            def active() -> bool:
+                rec = load_task(key)
+                return (rec["status"] == "working" and rec.get("event") != "cancelled"
+                        and rec.get("cancelRequestedAt") is None and rec.get("archivedAt") is None)
+
+            def record(**fields: Any) -> None:
+                with locked(tdir):
+                    rec = load_task(key)
+                    if rec["status"] == "working" and rec.get("archivedAt") is None:
+                        save_task(rec, "working", **fields)
+
+            res = opencode_run.execute(task, active, record)
+        else:
+            res = acp_client.execute_protocol_prompt(
+                agent=task["targetAgent"],
+                prompt=task["prompt"],
+                # 保留建单时的 requestedTransport 供恢复核对，执行只用本次复核的结果。
+                transport=w_pol["effectiveMode"],
+                allow_acpx=w_pol["requestedTransport"] == "auto" and w_pol["effectiveMode"] == "acp",
+                acp_cmd=task.get("acpCommand"),
+                cwd=task.get("cwd"),
+                session_id=task.get("targetSession") or None,
+                timeout=float(task.get("timeout", 180.0)),
+                on_working=mark_working,
+            )
 
         with locked(tdir):
             rec = load_task(key)
@@ -7092,6 +7152,16 @@ def run_protocol_dispatch(
             "requestedTransport": transport, **_rejected_acp_session(),
         }
 
+    bound_plan = {}
+    if target_agent == "opencode" and target_session:
+        try:
+            bound_plan = opencode_run.plan(target_session, target_policy, user_cfg, acp_cmd, cwd)
+        except ValueError as exc:
+            return {
+                "mode": "protocol", "targetAgent": target_agent, "targetSession": target_session,
+                "requestedTransport": transport, **opencode_run.reject(str(exc), target_policy["effectiveMode"]),
+            }
+
     key = uuid.uuid4().hex
     root = dispatches_root()
     home_root().mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -7099,7 +7169,13 @@ def run_protocol_dispatch(
     _private_dir(root)
     maybe_auto_prune()
 
-    resolved_cwd, isolated_ws = _resolve_protocol_cwd(cwd, key)
+    if target_session and target_agent in {"gemini", "claude"} and target_policy["effectiveMode"] == "cli":
+        # 历史会话属于原项目，临时目录不能替代。CLI 答案不代表活动终端已显示。
+        bound_plan = {
+            "cwd": cwd or os.getcwd(), "targetSessionRoute": "cli_history",
+            "targetTerminalOutputVerified": False, "targetReceiptVerified": False, "targetAutoResendAllowed": False,
+        }
+    resolved_cwd, isolated_ws = _resolve_protocol_cwd(bound_plan.get("cwd") or cwd, key)
     resolved_mode = caller_policy["effectiveMode"]
     eff_caller_app = caller_policy["effectiveApp"]
     if caller_agent == "opencode" and resolved_mode == "acp" and caller_policy["requestedApp"]:
@@ -7139,6 +7215,7 @@ def run_protocol_dispatch(
         "groupSize": group_size,
         "createdAt": int(time.time()),
     }
+    task.update(bound_plan)
     if disp_sum:
         task["summary"] = disp_sum
         if full_sum:
@@ -8343,6 +8420,11 @@ def _converge_unconfirmed_delivery_locked(
     now = int(time.time())
     prev_count = int(task.get("recoveryCount") or 0)
     inf = task.get("inFlightAttempt")
+    if isinstance(inf, dict) and inf.get("wakeChannel") == adapters.claude_peer.CHANNEL:
+        task["wakeChannel"] = adapters.claude_peer.CHANNEL
+        task["lastInFlightAttemptId"] = inf.get("attemptId")
+        task["receiptBaseline"] = inf.get("receiptBaseline")
+        task["submitObserved"] = inf.get("submitObserved") is True
     if isinstance(inf, dict) and inf.get("wakeChannel") == adapters.AGY_SIDECAR:
         task["wakeChannel"] = adapters.AGY_SIDECAR
         task["submitObserved"] = agy_sidecar.verified_inflight_submission(

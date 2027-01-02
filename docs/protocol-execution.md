@@ -39,11 +39,17 @@ synapse run --to gemini --transport auto --prompt "概括项目结构"
 
 MCP 调用 `synapse_config` 时可传 `{"action":"set","agent":"gemini","mode":"cli"}`。此时新任务只用 `gemini -p`。切到 `acp` 后，`auto` 按 ACP 策略执行。
 
-给 `run` 或 `synapse_run` 指定 `gemini:<session>` 时，内置 CLI 和内置 ACP 均返回 `session_resume_unsupported`。Gemini CLI 可以按 UUID 恢复磁盘历史，但无法凭此确认正在运行的客户端收到了请求。内置 `gemini --acp` 每次启动独立的 stdio 服务，无法通过会话 ID 访问另一条连接中的原会话。
+给 `run` 或 `synapse_run` 指定 `gemini:<完整 UUID>` 时，CLI 只允许在原项目中恢复唯一的历史会话。若检测到同项目的活动终端，返回 `gemini_terminal_required`，无法核实则停止。成功时核对终答中的会话 ID，标记 `targetSessionRoute=cli_history`，不声称已有终端显示了回答。内置 `gemini --acp` 启动独立服务，不能访问另一连接的活动会话。
 
 - 路由策略允许后，显式 `acp` 和选中内置 ACP 的 `auto` 在建单前返回 `status=error`、`deliveryState=rejected`、`autoResendAllowed=false`。前台和后台都不分配任务 ID、不启动进程、不改走其他通道或新会话。
 - 若可信的自定义 ACP 服务能绑定原会话，仍可通过单次命令或配置指定它。服务负责核对传入的会话 ID。若后台执行前配置被移除，执行器会再次检查并拒绝使用内置 ACP 续跑。
 - `send`、`reply` 和回传使用独立的投递策略。Gemini 缺少原会话绑定时，CLI 和 ACP 分别报告 `cli_session_binding_unsupported` 和 `acp_session_binding_unsupported`。
+
+### 已打开的终端如何收到续聊
+
+- 终端模式使用 `send`，需要答案时用 `prepare → send → confirm → result`。协议任务的 `run` 不代替终端投递。没有显式窗格条件时，Claude Code 可通过已登记的本机同伴通道向原交互进程发送，保留宿主对同伴消息的权限限制。Codex 可向原交互进程的队列发送。只要不能确认原进程归属，就不能将另一次 CLI 执行当作原终端收件。
+- Claude Code 的实收依据是新入队的完整正文及带有发送进程证明的同伴事件。只认沿对应父消息链到达的终答。断线后只读复核，缺失或重复的证据不会触发补发。
+- OpenCode 配为 ACP，指定目标 ID 并且 `transport=auto` 时，优先使用已核验的[原服务绑定](acp-session-delivery.md)。只有绑定的服务能让原客户端收到同一轮消息。独立协议执行没有原终端输出证明。显式 CLI、自定义协议或不匹配的路由不会借用其他绑定。
 
 ### 为 OpenCode 显式选择 CLI
 
@@ -61,13 +67,13 @@ OpenCode 默认使用 ACP。仅在明确选择 `synapse config set --agent openc
 | 绑定 OpenCode 原会话 | `requiresBinding=true` 时，先用 `bind-session` 登记可信回环服务，再用 `send` 投递和 `bound-recheck` 复核。绑定通道独立于外层终端。缺绑定或绑定撤销时分别为 `binding_not_found` 或 `binding_revoked`。 |
 | 新任务 | 查看 `protocolRuntimes.agents.<name>.recommendedTransport`。为 `null` 时，分别查看策略限制 `protocolRunBlockedReason` 和程序缺失等 `protocolRunUnavailableReason`。自定义 ACP 只检查首个程序，脚本、参数和协议仍需启动后验证。 |
 | 区分程序与通道 | `supportsCliRun`、`supportsAcpRun`、`supportsAcpx` 是执行器能力。`cliBinary`、`acpAvailable`、`acpxAvailable` 是本机探测结果。`acpxIssue` 区分 `missing_acpx` 与 `unsupported_acpx_agent`。原会话 CLI 回传另看 `supportsCliWake`。 |
-| 向终端窗格发送 | 查看 `supportsTerminalPane` 及 `terminalDrivers`。WezTerm、iTerm2 和 Terminal 须通过程序、窗格归属与草稿核验。Ghostty 缺少输入态证明，Wave 和 Warp 缺少后台窗格驱动。 |
+| 向终端窗格发送 | 查看 `terminalSessionRoute` 判断有无可选的原进程通道，`terminalSessionRequiresVerification` 指实际投递时仍需核验。普通按键能力另看 `supportsTerminalPane`、`terminalPaneBlockedReason` 和 `terminalDrivers`。WezTerm、iTerm2 和 Terminal 须通过程序、窗格归属与草稿核验。Ghostty 缺少输入态证明，Wave 和 Warp 缺少后台窗格驱动。 |
 
 例如，从 Cursor 发起新任务时，若 Gemini 的 `recommendedTransport` 为 `cli`，可用 `synapse run --from "cursor:$SESSION_ID" --to gemini --prompt "概括项目结构"`。若目标是已有 Gemini 会话，则无法用这个新任务证明原会话收件。
 
 ## 会话归属与失败处理
 
-- 给 `--to <agent>:<session>` 指定会话后，允许续跑的 ACP 通道把 ID 交给服务端核对。原生 CLI 的续跑目前只接入 Claude 与 AGY。其他原生命令和 `acpx exec` 会返回 `session_resume_unsupported`，避免另开任务冒充续跑。
+- 给 `--to <agent>:<session>` 指定会话后，允许续跑的 ACP 通道把 ID 交给服务端核对。原生 CLI 的续跑支持 Claude、AGY 和满足上述历史条件的 Gemini。Claude 检出活动原会话或不能排除冲突时停止。其他原生命令和 `acpx exec` 会返回 `session_resume_unsupported`，避免另开任务冒充续跑。
 - 新任务优先采用 Codex 标准错误流中的唯一会话回执。缺少回执时，只有前后快照能推断出唯一新增会话才填入 ID。快照是启发式判断，不能证明会话所有权。并发时请按任务 ID 取结果。
 - ACP 忽略标有其他会话 ID 的消息片段。`session/prompt` 终态必须显式携带 `stopReason` 或 `stop_reason` 字符串字段且值为 `end_turn`（两字段并存时须同为 `end_turn`）；字段缺失（`acp_missing_stop_reason`）、非字符串或纯空白（`acp_invalid_stop_reason`）、两字段取值矛盾（`acp_conflicting_stop_reason`）、非 `end_turn` 取消/截断（`acp_incomplete:<reason>`），以及终态会话不匹配、异常中断和空结果一律判失败且清空正文，不交付已收到的半截流式片段。自定义服务应返回明确的 `stopReason=end_turn`（或等价 `stop_reason=end_turn`）和有效文本。
 

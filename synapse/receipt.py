@@ -773,6 +773,7 @@ def find_authoritative_matches(
     *,
     expected_sha: Optional[str] = None,
     composer_channel: bool = False,
+    _claude_snapshot: Optional[list] = None,
 ) -> dict[str, Any]:
     """在目标原会话的权威存储中查找严格位于发送基线之后且正文 SHA-256 匹配的事件。"""
     expected_sha = expected_sha or digest(normalize_message_body(message))
@@ -855,8 +856,15 @@ def find_authoritative_matches(
         elif agent_l == "claude":
             jsonl = Path(base["jsonl"])
             after = int(base.get("line", 0))
-            for line_no, obj in adapters_mod.ClaudeTargetAdapter._read_lines(jsonl):
-                if line_no <= after:
+            rows = (_claude_snapshot if _claude_snapshot is not None
+                    else adapters_mod.ClaudeTargetAdapter._read_lines(jsonl))
+            if "claudePeerSender" in baseline_info:
+                from . import claude_peer
+                anchors = claude_peer.matches(rows, session, after, expected_sha, baseline_info["claudePeerSender"])
+                match_modes = dict.fromkeys(anchors, claude_peer.CHANNEL)
+                rows = []
+            for line_no, obj in rows:
+                if line_no <= after or obj.get("turnOrigin") == "peer":
                     continue
                 row_sid = obj.get("sessionId")
                 if isinstance(row_sid, str) and row_sid.strip() and row_sid.strip() != session:

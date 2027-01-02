@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
@@ -36,6 +37,10 @@ BOUND_PROTOCOLS = {"opencode": "opencode_http"}
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _OPENCODE_SESSION_RE = re.compile(r"^ses_[A-Za-z0-9]+$")
 _MSG_ID_RE = re.compile(r"^msg_[a-f0-9]{32}$")
+
+
+def valid_session(session: str) -> bool:
+    return bool(_OPENCODE_SESSION_RE.fullmatch(session))
 
 
 def _home_root() -> Path:
@@ -125,6 +130,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_http_deadline: ContextVar[Optional[float]] = ContextVar("bound_http_deadline", default=None)
+
+
+@contextmanager
+def http_deadline(deadline: float) -> Iterator[None]:
+    """同一任务的预检、投递和读回共用截止时间，互不影响其他会话。"""
+    token = _http_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _http_deadline.reset(token)
+
+
 def _make_http_api(server_url: str, *, timeout: float = 4.0) -> Callable[[str, Optional[dict[str, Any]]], Any]:
     base = _validate_loopback_url(server_url)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
@@ -144,7 +162,11 @@ def _make_http_api(server_url: str, *, timeout: float = 4.0) -> Callable[[str, O
             headers["Content-Type"] = "application/json"
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with opener.open(req, timeout=timeout) as resp:
+        deadline = _http_deadline.get()
+        remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("bound_session_timeout")
+        with opener.open(req, timeout=remaining) as resp:
             raw = resp.read().decode("utf-8", "replace")
             if not raw.strip():
                 return {}
@@ -182,7 +204,7 @@ class OpenCodeOriginalSession:
         self.ready = ready
         self.session_created: Optional[int] = None
         self.post_attempted = False
-        if not _OPENCODE_SESSION_RE.fullmatch(target.session):
+        if not valid_session(target.session):
             raise ValueError("invalid_session")
         self.route = f"session/{target.session}"
 
@@ -404,7 +426,7 @@ def bind_session(
     sess = (session or "").strip()
     if agent_l not in BOUND_PROTOCOLS:
         raise ValueError("unsupported_bound_session_agent")
-    if not _OPENCODE_SESSION_RE.fullmatch(sess):
+    if not valid_session(sess):
         raise ValueError("invalid_session")
     clean_url = _validate_loopback_url(server_url)
     proj = (project_id or "").strip()
@@ -514,7 +536,12 @@ def _binding_locator_matches(binding: dict[str, Any], task: dict[str, Any]) -> b
                 return False
     b_host = _normalize_host_label(str(binding.get("host") or ""))
     t_app = _normalize_host_label(str(task.get("callerApp") or ""))
-    if b_host and t_app and b_host != t_app:
+    policy = task.get("routePolicy") or {}
+    mode = task.get("resolvedWakeMode") or task.get("wakeMode")
+    # app 不能借用终端绑定。主动指定宿主时，缺少登记信息也不能证明匹配。
+    if mode in ("app", "desktop") and (b_host != "opencode" or t_app != b_host):
+        return False
+    if t_app and b_host != t_app and (b_host or policy.get("requestedApp") or mode != "tui"):
         return False
     return True
 
