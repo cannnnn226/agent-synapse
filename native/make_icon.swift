@@ -100,9 +100,9 @@ for r in [145.0, 245.0, 345.0] as [CGFloat] {
 // 4 条 S 型神经突触轴突从中心向四角舒展（对应多 Agent 互联网络）
 let branches: [(CGPoint, CGColor, CGFloat)] = [
     (CGPoint(x: c.x - 255, y: c.y + 195), color(0.22, 0.92, 0.66, 1), 0.58), // 左上 翡翠绿
-    (CGPoint(x: c.x + 255, y: c.y + 195), color(0.26, 0.80, 1.0, 1), 0.36),  // 右上 天蓝
+    (CGPoint(x: c.x + 255, y: c.y + 195), color(0.26, 0.80, 1.0, 1), 0.52),  // 右上 天蓝
     (CGPoint(x: c.x - 255, y: c.y - 195), color(0.22, 0.90, 0.76, 1), 0.72), // 左下 青绿
-    (CGPoint(x: c.x + 255, y: c.y - 195), color(0.58, 0.48, 1.0, 1), 0.46),  // 右下 紫罗兰
+    (CGPoint(x: c.x + 255, y: c.y - 195), color(0.58, 0.48, 1.0, 1), 0.48),  // 右下 紫罗兰
 ]
 
 for (endPt, col, pulseT) in branches {
@@ -147,28 +147,39 @@ for (endPt, col, pulseT) in branches {
     ctx.strokeEllipse(in: CGRect(x: endPt.x - 42, y: endPt.y - 42, width: 84, height: 84))
 }
 
-// 中心 SYNAPSE 神经核
-let coreR: CGFloat = 96
+// 沿用 SynapseCanvasView.drawHubCore 的就绪配色，放大中枢和节点以便缩小后辨认。
+let accent = NSColor(calibratedRed: 0.22, green: 0.89, blue: 0.62, alpha: 1)
+let coreR: CGFloat = 124
 let coreRect = CGRect(x: c.x - coreR, y: c.y - coreR, width: coreR * 2, height: coreR * 2)
 ctx.saveGState()
-ctx.setShadow(offset: .zero, blur: 36, color: color(0.22, 0.94, 0.72, 0.8))
-ctx.setFillColor(color(0.07, 0.10, 0.15, 0.96))
+ctx.setShadow(offset: .zero, blur: 36, color: accent.withAlphaComponent(0.8).cgColor)
+ctx.setFillColor(NSColor(calibratedRed: 0.09, green: 0.11, blue: 0.15, alpha: 1).cgColor)
 ctx.fillEllipse(in: coreRect)
 ctx.restoreGState()
 
-ctx.setLineWidth(8)
-ctx.setStrokeColor(color(0.24, 0.94, 0.72, 0.95))
+ctx.setLineWidth(10)
+ctx.setStrokeColor(accent.withAlphaComponent(0.92).cgColor)
 ctx.strokeEllipse(in: coreRect)
 
-// 核心发光能量瞳
-drawGlowingOrb(
-    ctx,
-    center: c,
-    radius: 34,
-    core: color(0.28, 0.98, 0.78, 1),
-    glow: color(0.24, 0.96, 0.74, 0.95),
-    blur: 28
-)
+// 等边三角形的重心与圆心重合，先连线再用实心节点盖住接缝。
+let halfSide: CGFloat = 50
+let height = halfSide * sqrt(3)
+let nodes = [
+    CGPoint(x: c.x, y: c.y + 2 * height / 3),
+    CGPoint(x: c.x - halfSide, y: c.y - height / 3),
+    CGPoint(x: c.x + halfSide, y: c.y - height / 3),
+]
+ctx.setLineWidth(9)
+ctx.setStrokeColor(accent.withAlphaComponent(0.72).cgColor)
+ctx.addLines(between: nodes)
+ctx.closePath()
+ctx.strokePath()
+
+let nodeR: CGFloat = 19
+ctx.setFillColor(accent.cgColor)
+for node in nodes {
+    ctx.fillEllipse(in: CGRect(x: node.x - nodeR, y: node.y - nodeR, width: nodeR * 2, height: nodeR * 2))
+}
 
 ctx.restoreGState()
 

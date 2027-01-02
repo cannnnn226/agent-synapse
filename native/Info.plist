@@ -18,6 +18,9 @@
 	<string>0.1</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<!-- 可执行文件也承载短命令。仅常驻主应用在启动时主动注册 Dock 图标。 -->
+	<key>LSUIElement</key>
+	<true/>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 </dict>

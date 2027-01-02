@@ -389,6 +389,46 @@ enum CommandDispatcher {
             let info = buildRuntimeInfoReport()
             return GUIRPCResponse(exitCode: 0, stdout: encodeJSON(info))
 
+        case "tasks-titles":
+            let doRefresh = hasFlag(args, "--refresh")
+            if doRefresh {
+                DispatchTaskSummary.invalidateSessionMetaCache()
+            }
+            let items = DispatchTaskSummary.loadRecent(limit: 200)
+            let rows: [[String: Any]] = items.map { t in
+                [
+                    "taskPrefix": String(t.task.prefix(8)),
+                    "targetAgent": t.targetAgent,
+                    "shortTargetSession": t.shortTargetSession,
+                    "sessionTitle": t.sessionTitle ?? "",
+                    "displayTargetTitle": t.displayTargetSessionTitle,
+                    "callerAgent": t.callerAgent,
+                    "shortCallerSession": t.shortCallerSession,
+                    "callerTitle": t.callerTitle ?? "",
+                    "displayCallerTitle": t.displayCallerSessionTitle,
+                    "isArchived": t.isArchived,
+                    "synapseArchived": t.isSynapseArchived,
+                    "recoveryState": t.recoveryState ?? "",
+                    "recoveryReason": t.recoveryReason ?? "",
+                    "recoveryAction": t.recoveryAction ?? "",
+                    "workerActive": t.workerActive,
+                ]
+            }
+            let payload: [String: Any] = [
+                "pid": ProcessInfo.processInfo.processIdentifier,
+                "refreshed": doRefresh,
+                "count": rows.count,
+                "tasks": rows,
+            ]
+            let jsonText: String
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+               let s = String(data: data, encoding: .utf8) {
+                jsonText = s + "\n"
+            } else {
+                jsonText = "{}\n"
+            }
+            return GUIRPCResponse(exitCode: 0, stdout: jsonText)
+
         case "idle-seconds":
             return GUIRPCResponse(exitCode: 0, stdout: encodeJSON(IdleDetector.reportNow()))
 
@@ -1048,6 +1088,962 @@ enum SynapseNativeSelfTest {
             check("rpc_framing_requires_newline", started && frameOk)
         }
 
+        // 11. 菜单栏小图标方向防倒置回归：栅格化为 36×36 (@2x) 位图，验证上方居中 1 个节点、下方左右 2 个节点（底边水平）
+        do {
+            let img = SynapseMenuBarIcon.makeTemplateImage(ready: true)
+            let w = 36, h = 36
+            var okOrientation = false
+            if let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ) {
+                rep.size = NSSize(width: 18, height: 18)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                img.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18))
+                NSGraphicsContext.restoreGraphicsState()
+
+                // NSBitmapImageRep colorAt(x, y): y=0 为顶部，y=35 为底部
+                func inkCount(xRange: Range<Int>, yRange: Range<Int>) -> Int {
+                    var cnt = 0
+                    for py in yRange {
+                        for px in xRange {
+                            if let c = rep.colorAt(x: px, y: py), c.alphaComponent > 0.25 {
+                                cnt += 1
+                            }
+                        }
+                    }
+                    return cnt
+                }
+                let topCenter = inkCount(xRange: 13..<23, yRange: 2..<14)
+                let topLeft = inkCount(xRange: 2..<12, yRange: 2..<14)
+                let topRight = inkCount(xRange: 24..<34, yRange: 2..<14)
+                let bottomLeft = inkCount(xRange: 2..<14, yRange: 20..<34)
+                let bottomRight = inkCount(xRange: 22..<34, yRange: 20..<34)
+                let bottomCenter = inkCount(xRange: 15..<21, yRange: 29..<35)
+                // 正三角：上方仅中间有节点（左右角落空白），下方左右对称有双节点且底部居中空白
+                okOrientation = img.isTemplate
+                    && topCenter >= 15 && topLeft == 0 && topRight == 0
+                    && bottomLeft >= 15 && bottomRight >= 15
+                    && abs(bottomLeft - bottomRight) <= 4
+                    && bottomCenter == 0
+            }
+            check("menubar_icon_upright_triangle", okOrientation)
+        }
+
+        // 12. 监控台剪贴板文件名过滤与投递/实收状态区分自测
+        do {
+            let clipFiltered = DispatchTaskSummary.sanitizeSingleLineTitle("codex-clipboard-ee000007-0000-4000-8000-000000000c3d.png")
+            let normalTitle = DispatchTaskSummary.sanitizeSingleLineTitle("# 正常会话标题")
+            let notifiedLabel = L10n.statusLabel("notified", lang: .zh)
+            let queuedLabel = L10n.statusLabel("queued", lang: .zh)
+            let noFlashLabel = L10n.statusLabel("deferred_no_flash", lang: .zh)
+            check("task_monitor_title_and_status_classification",
+                  clipFiltered == nil && normalTitle == "正常会话标题"
+                  && notifiedLabel == "仅系统通知" && queuedLabel == "已入队" && noFlashLabel == "已禁切窗·待重试")
+        }
+
+        // 13. 任务工作摘要脱敏提取、旧锚点 SHA-256 归属校验与隔离恢复自测
+        do {
+            let exTitle = TaskSummaryExtractor.extract(rawText: "原始长正文", explicitTitle: "修复反重力提前回传（token=sk-1234567890abcdef1234）")
+            let exSecretOnly = TaskSummaryExtractor.extract(rawText: "api_key=sk-1234567890abcdef1234 ghp_abcdefghijklmnopqrstuvwxyz123456")
+            let exPathRedacted = TaskSummaryExtractor.extract(
+                rawText: "[synapse:ee100006000000000000000000000000]\n\n给任务监控台每条记录加工作摘要。先完成原P0，再执行 tmp/synapse-3b1d541/r6b/subtitle/task.md，含安装重启。",
+                sessionTitle: "AgentSynapse"
+            )
+            // 隔离环境验证旧记录只读锚点恢复（校验 SHA-256 匹配才显示，篡改哈希必须拒显）
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory.appendingPathComponent("synapse-sum-selftest-\(UUID().uuidString)")
+            let sHome = tmpDir.appendingPathComponent("synapse")
+            let brain = tmpDir.appendingPathComponent("brain")
+            let sess = "sess-st-01"
+            let tpath = brain.appendingPathComponent(sess).appendingPathComponent(".system_generated/logs/transcript_full.jsonl")
+            let dOk = sHome.appendingPathComponent("dispatches/11111111111111111111111111111111")
+            let dBad = sHome.appendingPathComponent("dispatches/22222222222222222222222222222222")
+            try? fm.createDirectory(at: tpath.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.createDirectory(at: dOk, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: dBad, withIntermediateDirectories: true)
+            let marker = "[synapse:11111111111111111111111111111111]\n\n"
+            let fullMsg = marker + "给任务监控台增加工作摘要，参考 /Users/demo/secret.txt"
+            let sha = TaskSummaryExtractor.sha256Hex(fullMsg)
+            let rowObj: [String: Any] = [
+                "step_index": 42, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "content": "<USER_REQUEST>\n\(fullMsg)\n</USER_REQUEST>",
+            ]
+            if let rowData = try? JSONSerialization.data(withJSONObject: rowObj),
+               let rowStr = String(data: rowData, encoding: .utf8) {
+                try? (rowStr + "\n").write(to: tpath, atomically: true, encoding: .utf8)
+            }
+            let taskOkObj: [String: Any] = [
+                "task": "11111111111111111111111111111111", "callerAgent": "codex", "callerSession": "c1",
+                "targetAgent": "agy", "targetSession": sess, "status": "done", "updatedAt": 1798628000,
+                "marker": marker, "sha256": sha,
+                "binding": ["anchor": 42, "transcript": tpath.path],
+            ]
+            let taskBadObj: [String: Any] = [
+                "task": "22222222222222222222222222222222", "callerAgent": "codex", "callerSession": "c1",
+                "targetAgent": "agy", "targetSession": sess, "status": "done", "updatedAt": 1798627999,
+                "marker": marker, "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "binding": ["anchor": 42, "transcript": tpath.path],
+            ]
+            if let d1 = try? JSONSerialization.data(withJSONObject: taskOkObj) {
+                try? d1.write(to: dOk.appendingPathComponent("task.json"))
+            }
+            if let d2 = try? JSONSerialization.data(withJSONObject: taskBadObj) {
+                try? d2.write(to: dBad.appendingPathComponent("task.json"))
+            }
+            let prevHome = getenv("SYNAPSE_HOME").map { String(cString: $0) }
+            let prevBrain = getenv("AGY_BRAIN_DIR").map { String(cString: $0) }
+            setenv("SYNAPSE_HOME", sHome.path, 1)
+            setenv("AGY_BRAIN_DIR", brain.path, 1)
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            let loaded = DispatchTaskSummary.loadRecent(limit: 10)
+            if let ph = prevHome { setenv("SYNAPSE_HOME", ph, 1) } else { unsetenv("SYNAPSE_HOME") }
+            if let pb = prevBrain { setenv("AGY_BRAIN_DIR", pb, 1) } else { unsetenv("AGY_BRAIN_DIR") }
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            try? fm.removeItem(at: tmpDir)
+
+            let okItem = loaded.first { $0.task == "11111111111111111111111111111111" }
+            let badItem = loaded.first { $0.task == "22222222222222222222222222222222" }
+            let okSummary = okItem?.workSummary ?? ""
+            check("task_monitor_work_summary_extraction_and_anchor_recovery",
+                  exTitle?.display == "修复反重力提前回传"
+                  && exSecretOnly == nil
+                  && exPathRedacted?.display == "给任务监控台每条记录加工作摘要"
+                  && okSummary.contains("给任务监控台增加工作摘要")
+                  && !okSummary.contains("/Users/")
+                  && badItem?.workSummary == nil)
+        }
+
+        // 14. R7 跨适配器旧摘要恢复（Claude binding.jsonl 数组 + Codex input_text 换行 + 错会话拒显）+ 补漏脱敏 + 53 字长显式标题 + 680/820/920 中英文零重叠自测
+        do {
+            // 14a) 补漏脱敏：邮箱紧接中文、带国家码括号北美电话、相对源码路径；不误伤版本号和普通中文
+            let exEmailCn = TaskSummaryExtractor.extract(rawText: "联系 foo@bar.com请查收并修复 src/module/file.swift 与版本号 v2.5.1（2026-12-30）")
+            let exUsPhone = TaskSummaryExtractor.extract(rawText: "紧急联系 +1 (415) 555-0199 或 (415) 555-0199 处理订单接口超时")
+            let redactionOk = (exEmailCn?.full.contains("foo@bar.com") == false)
+                && (exEmailCn?.full.contains("src/module/file.swift") == false)
+                && (exEmailCn?.full.contains("v2.5.1") == true)
+                && (exEmailCn?.full.contains("2026-12-30") == true)
+                && (exUsPhone?.full.contains("415") == false)
+                && (exUsPhone?.full.contains("555-0199") == false)
+                && (exUsPhone?.full.contains("处理订单接口超时") == true)
+
+            // 14b) 隔离验证 Claude (binding.jsonl 数组 content) + Codex (input_text "\n" 拼接 + state_5.sqlite) + AGY 错会话拒显 + 53 字长显式标题
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory.appendingPathComponent("synapse-r7-selftest-\(UUID().uuidString)")
+            let sHome = tmpDir.appendingPathComponent("synapse")
+            let clProjects = tmpDir.appendingPathComponent("claude-proj")
+            let cxHome = tmpDir.appendingPathComponent("codex-home")
+            let brain = tmpDir.appendingPathComponent("brain")
+            let clFile = clProjects.appendingPathComponent("p1/cl-sess-1.jsonl")
+            let cxFile = cxHome.appendingPathComponent("sessions/rollout-cx.jsonl")
+            let cxOther = cxHome.appendingPathComponent("sessions/rollout-other.jsonl")
+            let agyOther = brain.appendingPathComponent("other-sess/.system_generated/logs/transcript_full.jsonl")
+            for u in [clFile, cxFile, cxOther, agyOther] {
+                try? fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            }
+
+            // Claude: array content [{"type":"text","text":...}, {"type":"text","text":...}]
+            let clMarker = "[synapse:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\n\n"
+            let clPart1 = clMarker + "排查网关超时根因"
+            let clPart2 = "补充连接池压测报告"
+            let clFull = clPart1 + "\n" + clPart2
+            let clRow: [String: Any] = [
+                "type": "user",
+                "message": [
+                    "role": "user",
+                    "content": [
+                        ["type": "text", "text": clPart1],
+                        ["type": "text", "text": clPart2],
+                    ],
+                ],
+            ]
+            if let d = try? JSONSerialization.data(withJSONObject: clRow), let s = String(data: d, encoding: .utf8) {
+                try? (s + "\n").write(to: clFile, atomically: true, encoding: .utf8)
+            }
+
+            // Codex: response_item input_text joined with "\n", ignoring non-input_text block
+            let cxMarker = "[synapse:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb]\n\n"
+            let cxP1 = cxMarker + "重构订单对账任务"
+            let cxP2 = "补齐幂等性单测"
+            let cxFull = cxP1 + "\n" + cxP2
+            let cxRow: [String: Any] = [
+                "type": "response_item",
+                "payload": [
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        ["type": "input_text", "text": cxP1],
+                        ["type": "output_text", "text": "SHOULD_BE_IGNORED"],
+                        ["type": "input_text", "text": cxP2],
+                    ],
+                ],
+            ]
+            if let d = try? JSONSerialization.data(withJSONObject: cxRow), let s = String(data: d, encoding: .utf8) {
+                try? (s + "\n").write(to: cxFile, atomically: true, encoding: .utf8)
+                try? (s + "\n").write(to: cxOther, atomically: true, encoding: .utf8)
+            }
+            // Write Codex state_5.sqlite pointing cx-uuid to cxFile (so pointing to cxOther fails ownership!)
+            let cxUuid = "019c0000-0000-7000-8000-000000000077"
+            var db: OpaquePointer?
+            let dbPath = cxHome.appendingPathComponent("state_5.sqlite").path
+            if sqlite3_open(dbPath, &db) == SQLITE_OK {
+                sqlite3_exec(db, "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, archived INTEGER, cwd TEXT);", nil, nil, nil)
+                let ins = "INSERT INTO threads VALUES ('\(cxUuid)', '\(cxFile.path)', 'Codex R7', 0, '/tmp');"
+                sqlite3_exec(db, ins, nil, nil, nil)
+                sqlite3_close(db)
+            }
+
+            // AGY other session transcript (must be rejected when targetSession != other-sess)
+            let agyMarker = "[synapse:cccccccccccccccccccccccccccccccc]\n\n"
+            let agyFull = agyMarker + "不应该被错会话恢复的文本"
+            let agyRow: [String: Any] = [
+                "step_index": 5, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "content": "<USER_REQUEST>\n\(agyFull)\n</USER_REQUEST>",
+            ]
+            if let d = try? JSONSerialization.data(withJSONObject: agyRow), let s = String(data: d, encoding: .utf8) {
+                try? (s + "\n").write(to: agyOther, atomically: true, encoding: .utf8)
+            }
+
+            func writeTask(_ id: String, _ obj: [String: Any]) {
+                let dir = sHome.appendingPathComponent("dispatches/\(id)")
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                if let d = try? JSONSerialization.data(withJSONObject: obj) {
+                    try? d.write(to: dir.appendingPathComponent("task.json"))
+                }
+            }
+            // Claude valid (binding.jsonl)
+            writeTask("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", [
+                "task": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "callerAgent": "agy", "callerSession": "s0",
+                "targetAgent": "claude", "targetSession": "cl-sess-1", "status": "done", "updatedAt": 1798629005,
+                "marker": clMarker, "sha256": TaskSummaryExtractor.sha256Hex(clFull),
+                "binding": ["anchor": 1, "jsonl": clFile.path],
+            ])
+            // Codex valid
+            writeTask("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", [
+                "task": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "callerAgent": "agy", "callerSession": "s0",
+                "targetAgent": "codex", "targetSession": cxUuid, "status": "done", "updatedAt": 1798629004,
+                "marker": cxMarker, "sha256": TaskSummaryExtractor.sha256Hex(cxFull),
+                "binding": ["anchor": 1, "rollout": cxFile.path],
+            ])
+            // Codex wrong-session rollout spoof -> must reject (nil)
+            writeTask("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb99", [
+                "task": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb99", "callerAgent": "agy", "callerSession": "s0",
+                "targetAgent": "codex", "targetSession": cxUuid, "status": "done", "updatedAt": 1798629003,
+                "marker": cxMarker, "sha256": TaskSummaryExtractor.sha256Hex(cxFull),
+                "binding": ["anchor": 1, "rollout": cxOther.path],
+            ])
+            // AGY wrong-session transcript spoof -> must reject (nil)
+            writeTask("cccccccccccccccccccccccccccccccc", [
+                "task": "cccccccccccccccccccccccccccccccc", "callerAgent": "codex", "callerSession": cxUuid,
+                "targetAgent": "agy", "targetSession": "target-sess-x", "status": "done", "updatedAt": 1798629002,
+                "marker": agyMarker, "sha256": TaskSummaryExtractor.sha256Hex(agyFull),
+                "binding": ["anchor": 5, "transcript": agyOther.path],
+            ])
+            // 53-char explicit title (full retained in title/summaryFull while display truncated)
+            let longTitle53 = "修复反重力与跨宿主共享输入框并发误投并补齐全部历史旧记录脱敏恢复和双环境隔离回归验收与尾部检索关键字验证完"
+            writeTask("dddddddddddddddddddddddddddddddd", [
+                "task": "dddddddddddddddddddddddddddddddd", "callerAgent": "codex", "callerSession": cxUuid,
+                "targetAgent": "agy", "targetSession": "target-sess-x", "status": "done", "updatedAt": 1798629006,
+                "title": longTitle53, "summary": String(longTitle53.prefix(37)) + "…", "summaryFull": longTitle53,
+            ])
+
+            let prevHome = getenv("SYNAPSE_HOME").map { String(cString: $0) }
+            let prevCl = getenv("CLAUDE_PROJECTS_DIR").map { String(cString: $0) }
+            let prevCx = getenv("CODEX_HOME").map { String(cString: $0) }
+            let prevBrain = getenv("AGY_BRAIN_DIR").map { String(cString: $0) }
+            setenv("SYNAPSE_HOME", sHome.path, 1)
+            setenv("CLAUDE_PROJECTS_DIR", clProjects.path, 1)
+            setenv("CODEX_HOME", cxHome.path, 1)
+            setenv("AGY_BRAIN_DIR", brain.path, 1)
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            let loaded = DispatchTaskSummary.loadRecent(limit: 20)
+            if let v = prevHome { setenv("SYNAPSE_HOME", v, 1) } else { unsetenv("SYNAPSE_HOME") }
+            if let v = prevCl { setenv("CLAUDE_PROJECTS_DIR", v, 1) } else { unsetenv("CLAUDE_PROJECTS_DIR") }
+            if let v = prevCx { setenv("CODEX_HOME", v, 1) } else { unsetenv("CODEX_HOME") }
+            if let v = prevBrain { setenv("AGY_BRAIN_DIR", v, 1) } else { unsetenv("AGY_BRAIN_DIR") }
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            try? fm.removeItem(at: tmpDir)
+
+            let clLoaded = loaded.first { $0.task == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+            let cxLoaded = loaded.first { $0.task == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+            let cxWrong = loaded.first { $0.task == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb99" }
+            let agyWrong = loaded.first { $0.task == "cccccccccccccccccccccccccccccccc" }
+            let longLoaded = loaded.first { $0.task == "dddddddddddddddddddddddddddddddd" }
+            let layoutCheck = MainConsoleWindowController.verifyTasksLayoutNoOverlap()
+            let okR7 = redactionOk
+                && (clLoaded?.workSummary?.contains("排查网关超时根因") == true)
+                && (cxLoaded?.workSummary?.contains("重构订单对账任务") == true)
+                && (cxLoaded?.workSummaryFull?.contains("SHOULD_BE_IGNORED") == false)
+                && (cxWrong?.workSummary == nil)
+                && (agyWrong?.workSummary == nil)
+                && (longTitle53.count == 53)
+                && (longLoaded?.workSummary?.hasSuffix("…") == true)
+                && (longLoaded?.workSummaryFull == longTitle53)
+                && (longLoaded?.workSummaryFull?.contains("尾部检索关键字验证完") == true)
+                && layoutCheck.ok
+            if !okR7 {
+                print("r7_detail: redaction=\(redactionOk) cl=\(clLoaded?.workSummary ?? "nil") cx=\(cxLoaded?.workSummary ?? "nil") cxWrong=\(cxWrong?.workSummary ?? "nil") agyWrong=\(agyWrong?.workSummary ?? "nil") len=\(longTitle53.count) longFull=\(longLoaded?.workSummaryFull ?? "nil") layout=\(layoutCheck.detail)")
+            }
+            check("task_monitor_r7_cross_adapter_redaction_long_title_and_header_layout", okR7)
+        }
+
+        // 15) R7 第六项：监控台会话名称精确映射（AGY WAL/繁忙保留/重命名、Codex session_index.jsonl 优先不读 threads.title、OpenCode、未命名防泄露）
+        do {
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory.appendingPathComponent("synapse-title-r7-\(UUID().uuidString)")
+            let sHome = tmpDir.appendingPathComponent(".agent-synapse")
+            let cxHome = tmpDir.appendingPathComponent(".codex")
+            let agyRoot = tmpDir.appendingPathComponent(".gemini/antigravity")
+            let brain = agyRoot.appendingPathComponent("brain")
+            let ocDbUrl = tmpDir.appendingPathComponent("opencode.db")
+            let agId = "11111111-1111-4111-8111-111111111111"
+            let agUnnamed = "22222222-2222-4222-8222-222222222222"
+            let cxId = "33333333-3333-7333-8333-333333333333"
+            let ocId = "sess_opencode_r7_001"
+            try? fm.createDirectory(at: sHome.appendingPathComponent("dispatches"), withIntermediateDirectories: true)
+            try? fm.createDirectory(at: cxHome, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: brain.appendingPathComponent("\(agId)/.system_generated/logs"), withIntermediateDirectories: true)
+            try? fm.createDirectory(at: brain.appendingPathComponent("\(agUnnamed)/.system_generated/logs"), withIntermediateDirectories: true)
+
+            // 写入可能被旧实现泄露的 transcript.jsonl
+            let leakRow = "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>RAW-AGENT-INSTRUCTION</USER_REQUEST>\"}\n"
+            try? leakRow.write(to: brain.appendingPathComponent("\(agId)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+            try? leakRow.write(to: brain.appendingPathComponent("\(agUnnamed)/.system_generated/logs/transcript.jsonl"), atomically: true, encoding: .utf8)
+
+            // AGY conversation_summaries.db
+            let agDbPath = agyRoot.appendingPathComponent("conversation_summaries.db").path
+            var agDb: OpaquePointer?
+            if sqlite3_open(agDbPath, &agDb) == SQLITE_OK {
+                sqlite3_exec(agDb, "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);", nil, nil, nil)
+                sqlite3_exec(agDb, "INSERT INTO conversation_summaries VALUES ('\(agId)', 'Calendar Agent');", nil, nil, nil)
+                sqlite3_close(agDb)
+            }
+
+            // Codex state_5.sqlite (含原始长提示词) + session_index.jsonl (多条历史含重命名与空值)
+            let cxDbPath = cxHome.appendingPathComponent("state_5.sqlite").path
+            var cxDb: OpaquePointer?
+            if sqlite3_open(cxDbPath, &cxDb) == SQLITE_OK {
+                sqlite3_exec(cxDb, "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, archived INTEGER, cwd TEXT, rollout_path TEXT);", nil, nil, nil)
+                sqlite3_exec(cxDb, "INSERT INTO threads VALUES ('\(cxId)', 'RAW-PROMPT-LONG', 0, '/tmp', '');", nil, nil, nil)
+                sqlite3_close(cxDb)
+            }
+            let cxIdx = cxHome.appendingPathComponent("session_index.jsonl")
+            let idxLines = [
+                "{\"id\":\"\(cxId)\",\"thread_name\":\"Old Example\",\"updated_at\":\"2026-12-30T01:01:01.000Z\"}",
+                "{broken-json",
+                "{\"id\":\"\(cxId)\",\"thread_name\":\"   \",\"updated_at\":\"2026-12-30T01:01:02.000Z\"}",
+                "{\"id\":\"\(cxId)\",\"thread_name\":\"Archive review\",\"updated_at\":\"2026-12-30T01:01:03.000Z\"}",
+            ].joined(separator: "\n") + "\n"
+            try? idxLines.write(to: cxIdx, atomically: true, encoding: .utf8)
+
+            // OpenCode session_v2
+            var ocDb: OpaquePointer?
+            if sqlite3_open(ocDbUrl.path, &ocDb) == SQLITE_OK {
+                sqlite3_exec(ocDb, "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, time_archived INTEGER);", nil, nil, nil)
+                sqlite3_exec(ocDb, "INSERT INTO session_v2 VALUES ('\(ocId)', 'OpenCode Native Title', NULL);", nil, nil, nil)
+                sqlite3_close(ocDb)
+            }
+
+            func writeT(_ id: String, _ obj: [String: Any]) {
+                let d = sHome.appendingPathComponent("dispatches/\(id)")
+                try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+                if let data = try? JSONSerialization.data(withJSONObject: obj) {
+                    try? data.write(to: d.appendingPathComponent("task.json"))
+                }
+            }
+            writeT("t1111111111111111111111111111111", ["task": "t1111111111111111111111111111111", "status": "working", "targetAgent": "agy", "targetSession": agId, "callerAgent": "codex", "callerSession": cxId, "updatedAt": 1798630100])
+            writeT("t2222222222222222222222222222222", ["task": "t2222222222222222222222222222222", "status": "done", "targetAgent": "codex", "targetSession": cxId, "callerAgent": "agy", "callerSession": agId, "updatedAt": 1798630099])
+            writeT("t3333333333333333333333333333333", ["task": "t3333333333333333333333333333333", "status": "done", "targetAgent": "agy", "targetSession": agUnnamed, "callerAgent": "cli", "callerSession": "", "updatedAt": 1798630098])
+            writeT("t4444444444444444444444444444444", ["task": "t4444444444444444444444444444444", "status": "done", "targetAgent": "opencode", "targetSession": ocId, "callerAgent": "cli", "callerSession": "", "updatedAt": 1798630097])
+
+            let prevHome = getenv("SYNAPSE_HOME").map { String(cString: $0) }
+            let prevCx = getenv("CODEX_HOME").map { String(cString: $0) }
+            let prevBrain = getenv("AGY_BRAIN_DIR").map { String(cString: $0) }
+            let prevOc = getenv("OPENCODE_DB_PATH").map { String(cString: $0) }
+            setenv("SYNAPSE_HOME", sHome.path, 1)
+            setenv("CODEX_HOME", cxHome.path, 1)
+            setenv("AGY_BRAIN_DIR", brain.path, 1)
+            setenv("OPENCODE_DB_PATH", ocDbUrl.path, 1)
+
+            // Phase 1: 正常读取
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            let r1 = DispatchTaskSummary.loadRecent(limit: 20)
+            let p1Ag = r1.first { $0.task == "t1111111111111111111111111111111" }
+            let p1Cx = r1.first { $0.task == "t2222222222222222222222222222222" }
+            let p1Un = r1.first { $0.task == "t3333333333333333333333333333333" }
+            let p1Oc = r1.first { $0.task == "t4444444444444444444444444444444" }
+            let activeFast = DispatchTaskSummary.countActiveTasks()
+
+            // Phase 2: 独占锁模拟数据库繁忙 -> 必须保留上一次可信名，绝不退回 RAW-AGENT-INSTRUCTION
+            var lockDb: OpaquePointer?
+            if sqlite3_open(agDbPath, &lockDb) == SQLITE_OK {
+                sqlite3_exec(lockDb, "BEGIN EXCLUSIVE;", nil, nil, nil)
+            }
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            let r2 = DispatchTaskSummary.loadRecent(limit: 20)
+            let p2Ag = r2.first { $0.task == "t1111111111111111111111111111111" }
+            if lockDb != nil {
+                sqlite3_exec(lockDb, "ROLLBACK;", nil, nil, nil)
+                sqlite3_close(lockDb)
+            }
+
+            // Phase 3: 改名后立即同步
+            var updDb: OpaquePointer?
+            if sqlite3_open(agDbPath, &updDb) == SQLITE_OK {
+                sqlite3_exec(updDb, "UPDATE conversation_summaries SET title = 'New Calendar' WHERE conversation_id = '\(agId)';", nil, nil, nil)
+                sqlite3_close(updDb)
+            }
+            if let fh = try? FileHandle(forWritingTo: cxIdx) {
+                fh.seekToEndOfFile()
+                if let d = "{\"id\":\"\(cxId)\",\"thread_name\":\"Fix dispatch titles\",\"updated_at\":\"2026-12-30T01:01:04.000Z\"}\n".data(using: .utf8) {
+                    fh.write(d)
+                }
+                try? fh.close()
+            }
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            let r3 = DispatchTaskSummary.loadRecent(limit: 20)
+            let p3Ag = r3.first { $0.task == "t1111111111111111111111111111111" }
+            let p3Cx = r3.first { $0.task == "t2222222222222222222222222222222" }
+
+            if let v = prevHome { setenv("SYNAPSE_HOME", v, 1) } else { unsetenv("SYNAPSE_HOME") }
+            if let v = prevCx { setenv("CODEX_HOME", v, 1) } else { unsetenv("CODEX_HOME") }
+            if let v = prevBrain { setenv("AGY_BRAIN_DIR", v, 1) } else { unsetenv("AGY_BRAIN_DIR") }
+            if let v = prevOc { setenv("OPENCODE_DB_PATH", v, 1) } else { unsetenv("OPENCODE_DB_PATH") }
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            try? fm.removeItem(at: tmpDir)
+
+            let okTitles = (p1Ag?.sessionTitle == "Calendar Agent")
+                && (p1Ag?.callerTitle == "Archive review")
+                && (p1Cx?.sessionTitle == "Archive review")
+                && (p1Cx?.callerTitle == "Calendar Agent")
+                && (p1Un?.sessionTitle == nil)
+                && !(p1Un?.displayTargetSessionTitle.contains("RAW-AGENT-INSTRUCTION") ?? true)
+                && (p1Oc?.sessionTitle == "OpenCode Native Title")
+                && (activeFast == 1)
+                && (p2Ag?.sessionTitle == "Calendar Agent")
+                && (p3Ag?.sessionTitle == "New Calendar")
+                && (p3Ag?.callerTitle == "Fix dispatch titles")
+                && (p3Cx?.sessionTitle == "Fix dispatch titles")
+                && (p3Cx?.callerTitle == "New Calendar")
+            check("task_monitor_session_titles_busy_rename_index_and_fallback", okTitles)
+        }
+
+        // 16) R8 只读恢复诊断：不创建 worker.lock、严禁复活 interrupted/cancelled/archived/prepared、中英文文案与卡片零重叠
+        do {
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory.appendingPathComponent("synapse-r8-selftest-\(UUID().uuidString)")
+            let sHome = tmpDir.appendingPathComponent(".agent-synapse")
+            try? fm.createDirectory(at: sHome.appendingPathComponent("dispatches"), withIntermediateDirectories: true)
+
+            func writeRec(_ id: String, _ obj: [String: Any]) {
+                let d = sHome.appendingPathComponent("dispatches/\(id)")
+                try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+                if let data = try? JSONSerialization.data(withJSONObject: obj) {
+                    try? data.write(to: d.appendingPathComponent("task.json"))
+                }
+            }
+            let idOrphan = "a1000000000000000000000000000001"
+            let idProtoLost = "a2000000000000000000000000000002"
+            let idSendCrash = "a3000000000000000000000000000003"
+            let idInterrupted = "ee100008000000000000000000000000"
+            let idPrepared = "a4000000000000000000000000000004"
+            let idArchived = "a5000000000000000000000000000005"
+            let idQueuedVerified = "a6000000000000000000000000000006"
+            let idUnboundNotQueued = "a7000000000000000000000000000007"
+
+            writeRec(idOrphan, [
+                "task": idOrphan, "status": "watching", "targetAgent": "agy", "targetSession": "s1",
+                "callerAgent": "codex", "callerSession": "c1", "updatedAt": 1798632005,
+                "binding": ["anchor": 10], "pid": Int(ProcessInfo.processInfo.processIdentifier),
+            ])
+            writeRec(idProtoLost, [
+                "task": idProtoLost, "mode": "protocol", "status": "working", "targetAgent": "opencode", "targetSession": "",
+                "callerAgent": "codex", "callerSession": "c1", "updatedAt": 1798632004,
+            ])
+            writeRec(idSendCrash, [
+                "task": idSendCrash, "status": "sending", "targetAgent": "agy", "targetSession": "s1",
+                "callerAgent": "codex", "callerSession": "c1", "updatedAt": 1798632003,
+                "lastWakeMessage": "wake", "sendAttemptedAt": 1798632002,
+            ])
+            writeRec(idInterrupted, [
+                "task": idInterrupted, "status": "interrupted", "event": "interrupted",
+                "targetAgent": "agy", "targetSession": "s1", "callerAgent": "codex", "callerSession": "c1",
+                "updatedAt": 1798632002, "binding": ["anchor": 4020],
+            ])
+            writeRec(idPrepared, [
+                "task": idPrepared, "status": "prepared", "targetAgent": "agy", "targetSession": "s1",
+                "callerAgent": "codex", "callerSession": "c1", "updatedAt": 1798632001,
+            ])
+            writeRec(idArchived, [
+                "task": idArchived, "status": "watching", "targetAgent": "agy", "targetSession": "s1",
+                "callerAgent": "codex", "callerSession": "c1", "updatedAt": 1798632000,
+                "binding": ["anchor": 12], "archivedAt": 1798632000,
+            ])
+            writeRec(idQueuedVerified, [
+                "task": idQueuedVerified, "status": "queued", "receiptVerified": true,
+                "deliveryState": "delivered_verified", "targetAgent": "opencode", "targetSession": "s1",
+                "callerAgent": "codex", "callerSession": "c1", "updatedAt": 1798631999,
+            ])
+            writeRec(idUnboundNotQueued, [
+                "task": idUnboundNotQueued, "status": "not_queued", "receiptDetail": "notification_failed",
+                "issue": "notification_failed", "targetAgent": "zcode", "targetSession": "z1",
+                "callerAgent": "agy", "callerSession": "lead", "updatedAt": 1798631998,
+            ])
+
+            let prevHome = getenv("SYNAPSE_HOME").map { String(cString: $0) }
+            setenv("SYNAPSE_HOME", sHome.path, 1)
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            let loaded = DispatchTaskSummary.loadRecent(limit: 20)
+            let hasRec = DispatchTaskSummary.hasRecoverableOrWaitingTasks()
+            // 仅剩一条提交中断记录时，定时器仍要检查迟到实收。缺凭据、已实收和已归档都不触发。
+            let solo = tmpDir.appendingPathComponent("late")
+            let soleFile = solo.appendingPathComponent("dispatches/aa000000000000000000000000000001/task.json")
+            try? fm.createDirectory(at: soleFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            setenv("SYNAPSE_HOME", solo.path, 1)
+            func scheduled(_ values: [String: Any]) -> Bool {
+                guard let data = try? JSONSerialization.data(withJSONObject: values) else { return false }
+                do { try data.write(to: soleFile) } catch { return false }
+                return DispatchTaskSummary.hasRecoverableOrWaitingTasks()
+            }
+            var late: [String: Any] = ["status": "unknown", "receiptVerified": false, "deliveryState": "submitted_unconfirmed", "lastWakeMessage": "wake"]
+            let missing = scheduled(late)
+            late["receiptBaseline"] = ["line": 7]
+            let pending = scheduled(late)
+            late["receiptVerified"] = true
+            let verified = scheduled(late)
+            late["receiptVerified"] = false
+            late["archivedAt"] = 1
+            let lateTimerOK = !missing && pending && !verified && !scheduled(late)
+            setenv("SYNAPSE_HOME", sHome.path, 1)
+            // 断言纯只读：未创建任何 worker.lock
+            let noLockCreated = ![idOrphan, idProtoLost, idSendCrash, idInterrupted, idPrepared, idArchived, idQueuedVerified, idUnboundNotQueued].contains {
+                fm.fileExists(atPath: sHome.appendingPathComponent("dispatches/\($0)/worker.lock").path)
+            }
+            if let v = prevHome { setenv("SYNAPSE_HOME", v, 1) } else { unsetenv("SYNAPSE_HOME") }
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            try? fm.removeItem(at: tmpDir)
+
+            let mOrphan = loaded.first { $0.task == idOrphan }
+            let mProto = loaded.first { $0.task == idProtoLost }
+            let mSend = loaded.first { $0.task == idSendCrash }
+            let mInt = loaded.first { $0.task == idInterrupted }
+            let mPrep = loaded.first { $0.task == idPrepared }
+            let mArch = loaded.first { $0.task == idArchived }
+            let mQueuedVer = loaded.first { $0.task == idQueuedVerified }
+            let mUnbound = loaded.first { $0.task == idUnboundNotQueued }
+            let zhLabel = L10n.recoveryStateLabel("manual_required", lang: .zh)
+            let enLabel = L10n.recoveryStateLabel("manual_required", lang: .en)
+            let okR8 = hasRec && lateTimerOK
+                && noLockCreated
+                && mOrphan?.recoveryState == "needs_watch_recovery"
+                && mOrphan?.workerActive == false
+                && (mOrphan?.displayRecoveryLine?.isEmpty == false)
+                && mProto?.recoveryState == "manual_required"
+                && mProto?.recoveryReason == "protocol_worker_lost"
+                && mSend?.recoveryState == "manual_required"
+                && mSend?.recoveryReason == "send_interrupted_unconfirmed"
+                && mInt?.recoveryState == "terminal_interrupted"
+                && mInt?.displayRecoveryLine == nil
+                && mPrep?.recoveryState == "not_recoverable"
+                && mArch?.recoveryState == "archived"
+                && mQueuedVer?.recoveryState == "settled"
+                && mUnbound?.recoveryState == "not_recoverable"
+                && zhLabel == "需人工核查"
+                && enLabel == "Manual Check Required"
+            check("task_monitor_r8_readonly_recovery_diagnostics_and_guards", okR8)
+        }
+
+        // 17) R9 数据反例与界面回归（多句自动摘要防原文落盘、CRLF 恢复、归属与冲突拒显、ZCode 精确消息ID、缓存键隔离、繁忙归档保留、空索引瞬时保留、小数秒排序、OpenCode 新旧表共存、1 item 语法与离线展开渲染只读校验）
+        do {
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory.appendingPathComponent("synapse-r9-selftest-\(UUID().uuidString)")
+            let sHome = tmpDir.appendingPathComponent(".agent-synapse")
+            let cxHome = tmpDir.appendingPathComponent(".codex")
+            let brain = tmpDir.appendingPathComponent(".gemini/antigravity/brain")
+            let clProjects = tmpDir.appendingPathComponent(".claude/projects")
+            let zDbUrl = tmpDir.appendingPathComponent(".zcode/cli/db/db.sqlite")
+            let ocDbUrl = tmpDir.appendingPathComponent(".local/share/opencode/opencode.db")
+            for dir in [
+                sHome.appendingPathComponent("dispatches"),
+                cxHome.appendingPathComponent("sessions"),
+                clProjects.appendingPathComponent("demo"),
+                zDbUrl.deletingLastPathComponent(),
+                ocDbUrl.deletingLastPathComponent(),
+            ] {
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            // 17a) 多句自动摘要绝不原样返回完整原文；旧记录无 title 仅 summaryFull 同样安全收敛
+            let plainMulti = "核对订单归档。检查异常订单重试结果。通知负责人并记录最后一条备注"
+            let autoEx = TaskSummaryExtractor.extract(rawText: plainMulti, explicitTitle: nil)
+            let continued = TaskSummaryExtractor.extract(rawText: "核查订单归档流程\n并修复历史摘要回显", explicitTitle: nil)
+            let autoNotVerbatim = (autoEx != nil)
+                && continued?.full == "核查订单归档流程：并修复历史摘要回显"
+                && (autoEx?.full != plainMulti)
+                && (autoEx?.display != plainMulti)
+                && (autoEx?.full.contains("核对订单归档") == true)
+                && (autoEx?.full.contains("最后一条备注") == false)
+
+            // 17b) 构造 AGY/Codex/Claude CRLF、Codex wrong-session & session_meta conflict、Claude sessionId conflict、ZCode wrong-message、OpenCode v1/v2 共存
+            let rawText = "核对工单，请联系 alex@example.invalid确认进度，电话 +1 (202) 555-0145，参考 src/module/file.swift，验证 v2.3.7 与 2026-12-30"
+            func writeTaskRec(_ id: String, _ obj: [String: Any]) {
+                let d = sHome.appendingPathComponent("dispatches/\(id)")
+                try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+                if let data = try? JSONSerialization.data(withJSONObject: obj) {
+                    try? data.write(to: d.appendingPathComponent("task.json"))
+                }
+            }
+
+            // AGY CRLF
+            let agSid = "r9-agy-crlf"
+            let agMarker = "[synapse:111111111111111111111111111111a1]\n\n"
+            let agFull = agMarker + rawText
+            let agFile = brain.appendingPathComponent("\(agSid)/.system_generated/logs/transcript_full.jsonl")
+            try? fm.createDirectory(at: agFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let agRow: [String: Any] = [
+                "step_index": 7, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                "content": "<USER_REQUEST>\r\n\(agFull)\r\n</USER_REQUEST>",
+            ]
+            if let d = try? JSONSerialization.data(withJSONObject: agRow), let s = String(data: d, encoding: .utf8) {
+                try? (s + "\r\n").write(to: agFile, atomically: true, encoding: .utf8)
+            }
+            writeTaskRec("111111111111111111111111111111a1", [
+                "task": "111111111111111111111111111111a1", "status": "done", "updatedAt": 1798640100,
+                "callerAgent": "cli", "callerSession": "", "targetAgent": "agy", "targetSession": agSid,
+                "marker": agMarker, "sha256": TaskSummaryExtractor.sha256Hex(agFull),
+                "binding": ["anchor": 7, "transcript": agFile.path],
+            ])
+
+            // Codex CRLF + wrong-session + session_meta conflict + archived/empty-index/time-precision
+            let cxOkSid = "019c0000-0000-7000-8000-00000000r901"
+            let cxConfSid = "019c0000-0000-7000-8000-00000000r902"
+            let cxMarker = "[synapse:222222222222222222222222222222b2]\n\n"
+            let cxFull = cxMarker + rawText
+            let cxOkFile = cxHome.appendingPathComponent("sessions/rollout-\(cxOkSid).jsonl")
+            let cxConfFile = cxHome.appendingPathComponent("sessions/rollout-\(cxConfSid).jsonl")
+            func writeCodexRollout(_ url: URL, metaId: String) {
+                let r1: [String: Any] = ["type": "session_meta", "payload": ["id": metaId]]
+                let r2: [String: Any] = [
+                    "type": "response_item",
+                    "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": cxFull]]],
+                ]
+                if let d1 = try? JSONSerialization.data(withJSONObject: r1),
+                   let d2 = try? JSONSerialization.data(withJSONObject: r2),
+                   let s1 = String(data: d1, encoding: .utf8),
+                   let s2 = String(data: d2, encoding: .utf8) {
+                    try? (s1 + "\r\n" + s2 + "\r\n").write(to: url, atomically: true, encoding: .utf8)
+                }
+            }
+            writeCodexRollout(cxOkFile, metaId: cxOkSid)
+            writeCodexRollout(cxConfFile, metaId: "019c0000-0000-7000-8000-00000000ffff")
+            let cxDbPath = cxHome.appendingPathComponent("state_5.sqlite").path
+            var cxDb: OpaquePointer?
+            if sqlite3_open(cxDbPath, &cxDb) == SQLITE_OK {
+                sqlite3_exec(cxDb, "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, archived INTEGER, cwd TEXT, rollout_path TEXT);", nil, nil, nil)
+                sqlite3_exec(cxDb, "INSERT INTO threads VALUES ('\(cxOkSid)', 'RAW', 1, '/tmp', '\(cxOkFile.path)');", nil, nil, nil)
+                sqlite3_exec(cxDb, "INSERT INTO threads VALUES ('\(cxConfSid)', 'RAW', 0, '/tmp', '\(cxConfFile.path)');", nil, nil, nil)
+                sqlite3_close(cxDb)
+            }
+            let cxIdx = cxHome.appendingPathComponent("session_index.jsonl")
+            try? ("{\"id\":\"\(cxOkSid)\",\"thread_name\":\"Initial Codex\",\"updated_at\":\"2026-12-30T01:01:03.000Z\"}\n")
+                .write(to: cxIdx, atomically: true, encoding: .utf8)
+
+            writeTaskRec("222222222222222222222222222222b2", [
+                "task": "222222222222222222222222222222b2", "status": "done", "updatedAt": 1798640099,
+                "callerAgent": "cli", "callerSession": "", "targetAgent": "codex", "targetSession": cxOkSid,
+                "marker": cxMarker, "sha256": TaskSummaryExtractor.sha256Hex(cxFull),
+                "binding": ["anchor": 2, "rollout": cxOkFile.path],
+            ])
+            writeTaskRec("222222222222222222222222222222b3", [
+                "task": "222222222222222222222222222222b3", "status": "done", "updatedAt": 1798640098,
+                "callerAgent": "cli", "callerSession": "", "targetAgent": "codex", "targetSession": "019c0000-0000-7000-8000-missing00000",
+                "marker": cxMarker, "sha256": TaskSummaryExtractor.sha256Hex(cxFull),
+                "binding": ["anchor": 2, "rollout": cxOkFile.path],
+            ])
+            writeTaskRec("222222222222222222222222222222b4", [
+                "task": "222222222222222222222222222222b4", "status": "done", "updatedAt": 1798640097,
+                "callerAgent": "cli", "callerSession": "", "targetAgent": "codex", "targetSession": cxConfSid,
+                "marker": cxMarker, "sha256": TaskSummaryExtractor.sha256Hex(cxFull),
+                "binding": ["anchor": 2, "rollout": cxConfFile.path],
+            ])
+
+            // Claude CRLF + sessionId conflict + cache targetSession change
+            let clOkSid = "cl-r9-ok"
+            let clConfSid = "cl-r9-conf"
+            let clMarker = "[synapse:333333333333333333333333333333c3]\n\n"
+            let clFull = clMarker + rawText
+            let clOkFile = clProjects.appendingPathComponent("demo/\(clOkSid).jsonl")
+            let clConfFile = clProjects.appendingPathComponent("demo/\(clConfSid).jsonl")
+            func writeClaudeFile(_ url: URL, rowSid: String) {
+                let r1: [String: Any] = ["type": "assistant", "message": ["role": "assistant", "content": "accepted"]]
+                let r2: [String: Any] = [
+                    "type": "user", "sessionId": rowSid,
+                    "message": ["role": "user", "content": [["type": "text", "text": clFull]]],
+                ]
+                if let d1 = try? JSONSerialization.data(withJSONObject: r1),
+                   let d2 = try? JSONSerialization.data(withJSONObject: r2),
+                   let s1 = String(data: d1, encoding: .utf8),
+                   let s2 = String(data: d2, encoding: .utf8) {
+                    try? (s1 + "\r\n" + s2 + "\r\n").write(to: url, atomically: true, encoding: .utf8)
+                }
+            }
+            writeClaudeFile(clOkFile, rowSid: clOkSid)
+            writeClaudeFile(clConfFile, rowSid: "cl-other-session")
+            let clCacheTaskId = "333333333333333333333333333333c3"
+            writeTaskRec(clCacheTaskId, [
+                "task": clCacheTaskId, "status": "done", "updatedAt": 1798640096,
+                "callerAgent": "cli", "callerSession": "", "targetAgent": "claude", "targetSession": clOkSid,
+                "marker": clMarker, "sha256": TaskSummaryExtractor.sha256Hex(clFull),
+                "binding": ["anchor": 2, "jsonl": clOkFile.path],
+            ])
+            writeTaskRec("333333333333333333333333333333c4", [
+                "task": "333333333333333333333333333333c4", "status": "done", "updatedAt": 1798640095,
+                "callerAgent": "cli", "callerSession": "", "targetAgent": "claude", "targetSession": clConfSid,
+                "marker": clMarker, "sha256": TaskSummaryExtractor.sha256Hex(clFull),
+                "binding": ["anchor": 2, "jsonl": clConfFile.path],
+            ])
+
+            // ZCode exact message ID check
+            let zSid = "z-r9-ok"
+            let zMsgId = "msg-r9-exact"
+            let zMarker = "[synapse:444444444444444444444444444444d4]\n\n"
+            let zFull = zMarker + rawText
+            var zDb: OpaquePointer?
+            if sqlite3_open(zDbUrl.path, &zDb) == SQLITE_OK {
+                sqlite3_exec(zDb, "CREATE TABLE session(id TEXT PRIMARY KEY, title TEXT, time_archived INTEGER, time_deleted INTEGER); CREATE TABLE message(id TEXT, session_id TEXT, sequence INTEGER, data TEXT);", nil, nil, nil)
+                let zDataObj: [String: Any] = ["metadata": ["conversationInputIntent": ["text": zFull]]]
+                if let d = try? JSONSerialization.data(withJSONObject: zDataObj), let s = String(data: d, encoding: .utf8) {
+                    let esc = s.replacingOccurrences(of: "'", with: "''")
+                    sqlite3_exec(zDb, "INSERT INTO session VALUES ('\(zSid)', 'ZCode R9', NULL, NULL);", nil, nil, nil)
+                    sqlite3_exec(zDb, "INSERT INTO message VALUES ('\(zMsgId)', '\(zSid)', 7, '\(esc)');", nil, nil, nil)
+                }
+                sqlite3_close(zDb)
+            }
+            writeTaskRec("444444444444444444444444444444d4", [
+                "task": "444444444444444444444444444444d4", "status": "done", "updatedAt": 1798640094,
+                "callerAgent": "cli", "callerSession": "", "targetAgent": "zcode", "targetSession": zSid,
+                "marker": zMarker, "sha256": TaskSummaryExtractor.sha256Hex(zFull),
+                "binding": ["anchor": 7, "message": zMsgId],
+            ])
+            writeTaskRec("444444444444444444444444444444d5", [
+                "task": "444444444444444444444444444444d5", "status": "done", "updatedAt": 1798640093,
+                "callerAgent": "cli", "callerSession": "", "targetAgent": "zcode", "targetSession": zSid,
+                "marker": zMarker, "sha256": TaskSummaryExtractor.sha256Hex(zFull),
+                "binding": ["anchor": 7, "message": "msg-wrong-id"],
+            ])
+
+            // OpenCode session_v2 + legacy session coexistence
+            let ocSid = "oc-legacy-r9"
+            var ocDb: OpaquePointer?
+            if sqlite3_open(ocDbUrl.path, &ocDb) == SQLITE_OK {
+                sqlite3_exec(ocDb, "CREATE TABLE session_v2(id TEXT PRIMARY KEY, title TEXT, time_archived INTEGER); CREATE TABLE session(id TEXT PRIMARY KEY, title TEXT, time_archived INTEGER);", nil, nil, nil)
+                sqlite3_exec(ocDb, "INSERT INTO session VALUES ('\(ocSid)', 'Legacy OpenCode', NULL);", nil, nil, nil)
+                sqlite3_close(ocDb)
+            }
+            writeTaskRec("555555555555555555555555555555e5", [
+                "task": "555555555555555555555555555555e5", "status": "done", "updatedAt": 1798640092,
+                "callerAgent": "cli", "callerSession": "", "targetAgent": "opencode", "targetSession": ocSid,
+                "summary": plainMulti, "summaryFull": plainMulti,
+            ])
+
+            let prevHome = getenv("SYNAPSE_HOME").map { String(cString: $0) }
+            let prevCx = getenv("CODEX_HOME").map { String(cString: $0) }
+            let prevBrain = getenv("AGY_BRAIN_DIR").map { String(cString: $0) }
+            let prevCl = getenv("CLAUDE_PROJECTS_DIR").map { String(cString: $0) }
+            let prevZ = getenv("ZCODE_DB_PATH").map { String(cString: $0) }
+            let prevOc = getenv("OPENCODE_DB_PATH").map { String(cString: $0) }
+            setenv("SYNAPSE_HOME", sHome.path, 1)
+            setenv("CODEX_HOME", cxHome.path, 1)
+            setenv("AGY_BRAIN_DIR", brain.path, 1)
+            setenv("CLAUDE_PROJECTS_DIR", clProjects.path, 1)
+            setenv("ZCODE_DB_PATH", zDbUrl.path, 1)
+            setenv("OPENCODE_DB_PATH", ocDbUrl.path, 1)
+
+            DispatchTaskSummary.invalidateSessionMetaCache(clearAnchorCache: true)
+            let p1 = Dictionary(uniqueKeysWithValues: DispatchTaskSummary.loadRecent(limit: 30).map { ($0.task, $0) })
+
+            // 变更 Claude 任务 targetSession（不清锚点缓存），验证缓存键隔离不泄露旧会话摘要
+            writeTaskRec(clCacheTaskId, [
+                "task": clCacheTaskId, "status": "done", "updatedAt": 1798640096,
+                "callerAgent": "cli", "callerSession": "", "targetAgent": "claude", "targetSession": "cl-new-changed-sid",
+                "marker": clMarker, "sha256": TaskSummaryExtractor.sha256Hex(clFull),
+                "binding": ["anchor": 2, "jsonl": clOkFile.path],
+            ])
+            DispatchTaskSummary.invalidateSessionMetaCache(clearAnchorCache: false)
+            let p2 = Dictionary(uniqueKeysWithValues: DispatchTaskSummary.loadRecent(limit: 30).map { ($0.task, $0) })
+
+            // 锁住 state_5.sqlite 模拟繁忙：archived 必须保持 true
+            var lockDb: OpaquePointer?
+            if sqlite3_open(cxDbPath, &lockDb) == SQLITE_OK {
+                sqlite3_exec(lockDb, "BEGIN EXCLUSIVE;", nil, nil, nil)
+            }
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            let pBusy = Dictionary(uniqueKeysWithValues: DispatchTaskSummary.loadRecent(limit: 30).map { ($0.task, $0) })
+            if lockDb != nil {
+                sqlite3_exec(lockDb, "ROLLBACK;", nil, nil, nil)
+                sqlite3_close(lockDb)
+            }
+
+            // 清空 session_index.jsonl 模拟瞬时重写：必须保留上次可信名 Initial Codex
+            try? "".write(to: cxIdx, atomically: true, encoding: .utf8)
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            let pEmptyIdx = Dictionary(uniqueKeysWithValues: DispatchTaskSummary.loadRecent(limit: 30).map { ($0.task, $0) })
+
+            // 带小数秒 01:01:04.100Z 晚于不带小数秒 01:01:04Z
+            let tsLines = [
+                "{\"id\":\"\(cxOkSid)\",\"thread_name\":\"New name\",\"updated_at\":\"2026-12-30T01:01:04.100Z\"}",
+                "{\"id\":\"\(cxOkSid)\",\"thread_name\":\"Older name\",\"updated_at\":\"2026-12-30T01:01:04Z\"}",
+            ].joined(separator: "\n") + "\n"
+            try? tsLines.write(to: cxIdx, atomically: true, encoding: .utf8)
+            DispatchTaskSummary.invalidateSessionMetaCache()
+            let pTime = Dictionary(uniqueKeysWithValues: DispatchTaskSummary.loadRecent(limit: 30).map { ($0.task, $0) })
+
+            // 验证离线展开渲染在隔离目录导出 680/820/920 及 expanded 图，且不修改 config.json
+            let renderOut = tmpDir.appendingPathComponent("renders")
+            let cfgPath = sHome.appendingPathComponent("config.json")
+            let cfgBefore = try? Data(contentsOf: cfgPath)
+            let renderOk = MainConsoleWindowController.renderSnapshots(outDir: renderOut.path, includeExpanded: true)
+            let cfgAfter = try? Data(contentsOf: cfgPath)
+            let expectedRenders = [
+                "tasks-zh-680.png", "tasks-en-680.png", "tasks-zh-820.png", "tasks-en-820.png", "tasks-zh-920.png", "tasks-en-920.png",
+                "tasks-zh-680-expanded.png", "tasks-en-680-expanded.png", "tasks-zh-820-expanded.png", "tasks-en-820-expanded.png",
+            ]
+            let rendersExist = renderOk && (cfgBefore == cfgAfter) && expectedRenders.allSatisfy {
+                let p = renderOut.appendingPathComponent($0).path
+                let sz = (try? fm.attributesOfItem(atPath: p)[.size] as? NSNumber)?.intValue ?? 0
+                return sz > 1024
+            }
+
+            if let v = prevHome { setenv("SYNAPSE_HOME", v, 1) } else { unsetenv("SYNAPSE_HOME") }
+            if let v = prevCx { setenv("CODEX_HOME", v, 1) } else { unsetenv("CODEX_HOME") }
+            if let v = prevBrain { setenv("AGY_BRAIN_DIR", v, 1) } else { unsetenv("AGY_BRAIN_DIR") }
+            if let v = prevCl { setenv("CLAUDE_PROJECTS_DIR", v, 1) } else { unsetenv("CLAUDE_PROJECTS_DIR") }
+            if let v = prevZ { setenv("ZCODE_DB_PATH", v, 1) } else { unsetenv("ZCODE_DB_PATH") }
+            if let v = prevOc { setenv("OPENCODE_DB_PATH", v, 1) } else { unsetenv("OPENCODE_DB_PATH") }
+            DispatchTaskSummary.invalidateSessionMetaCache(clearAnchorCache: true)
+            try? fm.removeItem(at: tmpDir)
+
+            let pluralOk = (L10n.groupItemsCount(1, lang: .en) == "1 item")
+                && (L10n.groupItemsCount(2, lang: .en) == "2 items")
+                && (L10n.groupItemsCount(1, active: 1, lang: .en) == "1 active · 1 item")
+            let okR9 = autoNotVerbatim
+                && (p1["111111111111111111111111111111a1"]?.workSummaryFull?.contains("v2.3.7") == true)
+                && (p1["222222222222222222222222222222b2"]?.workSummaryFull?.contains("v2.3.7") == true)
+                && (p1["222222222222222222222222222222b3"]?.workSummary == nil)
+                && (p1["222222222222222222222222222222b4"]?.workSummary == nil)
+                && (p1[clCacheTaskId]?.workSummaryFull?.contains("v2.3.7") == true)
+                && (p1["333333333333333333333333333333c4"]?.workSummary == nil)
+                && (p1["444444444444444444444444444444d4"]?.workSummaryFull?.contains("v2.3.7") == true)
+                && (p1["444444444444444444444444444444d5"]?.workSummary == nil)
+                && (p1["555555555555555555555555555555e5"]?.sessionTitle == "Legacy OpenCode")
+                && (p1["555555555555555555555555555555e5"]?.workSummaryFull != plainMulti)
+                && (p2[clCacheTaskId]?.workSummary == nil)
+                && (pBusy["222222222222222222222222222222b2"]?.isArchived == true)
+                && (pEmptyIdx["222222222222222222222222222222b2"]?.sessionTitle == "Initial Codex")
+                && (pTime["222222222222222222222222222222b2"]?.sessionTitle == "New name")
+                && pluralOk
+                && rendersExist
+            check("task_monitor_r9_data_edge_cases_and_ui_regression", okR9)
+        }
+
+        // 归档与恢复共用目录锁。三种入口都必须跳过使用中的记录，解锁后可以正常归档。
+        do {
+            let fm = FileManager.default
+            let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let taskId = String(repeating: "b", count: 32)
+            let dir = home.appendingPathComponent("dispatches").appendingPathComponent(taskId)
+            let previous = getenv("SYNAPSE_HOME").map { String(cString: $0) }
+            defer {
+                if let old = previous { setenv("SYNAPSE_HOME", old, 1) } else { unsetenv("SYNAPSE_HOME") }
+                try? fm.removeItem(at: home)
+            }
+            setenv("SYNAPSE_HOME", home.path, 1)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("task.json")
+            let initial = Data(#"{"status":"done","targetAgent":"agy","targetSession":"group-a"}"#.utf8)
+            try? initial.write(to: file)
+            let fd = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_EXLOCK | O_NONBLOCK)
+            let blocked = fd >= 0
+                && !SynapseConfigStore.setTaskArchived(taskId: taskId, archived: true)
+                && SynapseConfigStore.archiveAllCompletedTasks() == 0
+                && SynapseConfigStore.archiveCompletedSessions().dispatches == 0
+                && (try? Data(contentsOf: file)) == initial
+            if fd >= 0 { Darwin.close(fd) }
+            let unlocked = SynapseConfigStore.archiveCompletedSessions().dispatches == 1
+                && SynapseConfigStore.setTaskArchived(taskId: taskId, archived: false)
+                && SynapseConfigStore.archiveAllCompletedTasks() == 1
+            check("archive_respects_recovery_directory_lock", blocked && unlocked)
+        }
+
+        // 19. R10：多轮对话加载、空会话 CLI 标题消重与 route_blocked/paused 状态标签
+        do {
+            let fm = FileManager.default
+            let home = fm.temporaryDirectory.appendingPathComponent("synapse-r10-st-\(UUID().uuidString)")
+            let previous = getenv("SYNAPSE_HOME").map { String(cString: $0) }
+            defer {
+                if let old = previous { setenv("SYNAPSE_HOME", old, 1) } else { unsetenv("SYNAPSE_HOME") }
+                try? fm.removeItem(at: home)
+            }
+            setenv("SYNAPSE_HOME", home.path, 1)
+            let d1 = home.appendingPathComponent("dispatches").appendingPathComponent("aaaa1111aaaa1111aaaa1111aaaa1111")
+            let d2 = home.appendingPathComponent("dispatches").appendingPathComponent("bbbb2222bbbb2222bbbb2222bbbb2222")
+            let convDir = home.appendingPathComponent("conversations")
+            try? fm.createDirectory(at: d1, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: d2, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: convDir, withIntermediateDirectories: true)
+            let t1 = #"{"task":"aaaa1111aaaa1111aaaa1111aaaa1111","mode":"protocol","requestedTransport":"cli","status":"route_blocked","callerAgent":"codex","callerSession":"c1","targetAgent":"agy","targetSession":"","summary":"核查路由策略","updatedAt":1700000001}"#
+            let t2 = #"{"task":"bbbb2222bbbb2222bbbb2222bbbb2222","mode":"protocol","requestedTransport":"cli","status":"done","callerAgent":"codex","callerSession":"c1","targetAgent":"agy","targetSession":"","updatedAt":1700000002}"#
+            let t3 = #"{"task":"cccc3333cccc3333cccc3333cccc3333","returnVia":"inline","status":"done","deliveryState":"inline_ready","inlineReturned":false,"receiptVerified":false,"binding":{"anchor":1},"callerAgent":"codex","callerSession":"c1","targetAgent":"agy","targetSession":"s1","summary":"离线就绪待取","updatedAt":1700000003}"#
+            let t4 = #"{"task":"dddd4444dddd4444dddd4444dddd4444","returnVia":"inline","status":"done","deliveryState":"returned_inline","inlineReturned":true,"receiptVerified":false,"binding":{"anchor":1},"callerAgent":"codex","callerSession":"c1","targetAgent":"agy","targetSession":"s1","summary":"已按归属返回","updatedAt":1700000004}"#
+            let d3 = home.appendingPathComponent("dispatches").appendingPathComponent("cccc3333cccc3333cccc3333cccc3333")
+            let d4 = home.appendingPathComponent("dispatches").appendingPathComponent("dddd4444dddd4444dddd4444dddd4444")
+            try? fm.createDirectory(at: d3, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: d4, withIntermediateDirectories: true)
+            try? Data(t1.utf8).write(to: d1.appendingPathComponent("task.json"))
+            try? Data(t2.utf8).write(to: d2.appendingPathComponent("task.json"))
+            try? Data(t3.utf8).write(to: d3.appendingPathComponent("task.json"))
+            try? Data(t4.utf8).write(to: d4.appendingPathComponent("task.json"))
+            let convJson = #"{"conversationId":"conv-r10test01","topic":"双向协同","participants":[{"agent":"agy","session":"s1"},{"agent":"codex","session":"c1"}],"createdAt":1700000001,"updatedAt":1700000003,"messages":[{"messageId":"msg-1","conversationId":"conv-r10test01","kind":"message","fromAgent":"agy","fromSession":"s1","toAgent":"codex","toSession":"c1","status":"woken","deliveryState":"delivered_verified","receiptVerified":true,"summary":"首轮询问","createdAt":1700000001,"updatedAt":1700000001},{"messageId":"msg-2","conversationId":"conv-r10test01","kind":"message","fromAgent":"codex","fromSession":"c1","toAgent":"agy","toSession":"s1","replyToMessageId":"msg-1","status":"woken","deliveryState":"delivered_verified","receiptVerified":true,"summary":"次轮回复","createdAt":1700000002,"updatedAt":1700000002}]}"#
+            try? Data(convJson.utf8).write(to: convDir.appendingPathComponent("conv-r10test01.json"))
+
+            let prevLang = L10n.overrideLang
+            L10n.overrideLang = .zh
+            let loadedTasks = DispatchTaskSummary.loadRecent(limit: 20)
+            let byId = Dictionary(uniqueKeysWithValues: loadedTasks.map { ($0.task, $0) })
+            let title1 = byId["aaaa1111aaaa1111aaaa1111aaaa1111"]?.displayTargetSessionTitle ?? ""
+            let title2 = byId["bbbb2222bbbb2222bbbb2222bbbb2222"]?.displayTargetSessionTitle ?? ""
+            let inlineReadyTask = byId["cccc3333cccc3333cccc3333cccc3333"]
+            let inlineReturnedTask = byId["dddd4444dddd4444dddd4444dddd4444"]
+            let inlineStatesOk = (inlineReadyTask?.recoveryState == "inline_ready")
+                && (inlineReadyTask?.statusLabel == "待原请求取回")
+                && (inlineReturnedTask?.recoveryState == "settled")
+                && (inlineReturnedTask?.statusLabel == "已原请求返回")
+            L10n.overrideLang = prevLang
+            let convs = ConversationRecord.loadAll(limit: 20)
+            let labelsOk = L10n.statusLabel("route_blocked", lang: .zh) == "路由已阻断"
+                && L10n.statusLabel("paused", lang: .zh) == "已暂停"
+                && L10n.statusLabel("route_blocked", lang: .en) == "Route Blocked"
+                && L10n.statusLabel("paused", lang: .en) == "Paused"
+                && inlineStatesOk
+            let okR10 = (title1 == "核查路由策略")
+                && (title2 != title1)
+                && title2.contains("bbbb2222")
+                && convs.count == 1
+                && convs[0].participants.count == 2
+                && convs[0].messages.count == 2
+                && convs[0].messages[1].replyToMessageId == "msg-1"
+                && labelsOk
+            check("r10_conversations_empty_cli_titles_and_status_labels", okR10)
+        }
+
+        // 20. 菜单栏与侧栏「任务监控台」永久无活跃数字角标与占位（保留内页统计、画布动画与权限警示）
+        do {
+            let (okBadge, detailBadge) = MainConsoleWindowController.selfTestNoActiveCountBadges()
+            check("active_count_badges_removed_menubar_and_sidebar", okBadge, detailBadge)
+        }
+
         // 21. 原生通知按唯一 ID 去重、定向撤回临时兜底与测试隔离 sink
         do {
             let (okMem, detailMem) = SynapseNotificationCenter.selfTestDedupAndTargetedDismiss()
@@ -1067,6 +2063,235 @@ enum SynapseNativeSelfTest {
                 && lines[0].contains("synapse-fallback-send-111111111111-a1")
                 && lines[1].contains("\"action\":\"dismiss\"")
             check("notification_id_dedup_targeted_dismiss_and_sink_isolation", okMem && okSink, okMem ? (okSink ? "" : "sink_failed") : detailMem)
+        }
+
+        // 22. 任务监控台双阶段首屏快读、流式锚点恢复、批量 SQLite 变更感知与并发过期回调丢弃
+        do {
+            let (okPerf, detailPerf) = MainConsoleWindowController.selfTestTwoPhasePerfAndRefresh()
+            check("task_monitor_two_phase_perf_and_incremental_enrichment", okPerf, detailPerf)
+        }
+
+        // 23. 控制台禁用 Agent 与安全移除托管 MCP 闭环（草稿隔离、保留自定义配置与既有文件、防静默复活、保护用户修改配置、区分需重载宿主）
+        do {
+            let (okDis, detailDis) = MainConsoleWindowController.selfTestDisableAndMCPIntegrationGuards()
+            check("disable_agent_and_safe_mcp_removal_guards", okDis, detailDis)
+        }
+
+        // 24. 冷启动拉起前夺焦风险拦截、同名假宿主 Bundle ID 拦截与旧客户端错误回执防误重试（全临时目录，0 实际进程拉起、0 夺焦）
+        do {
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory.appendingPathComponent("synapse-r12-selftest-\(UUID().uuidString)")
+            let markerURL = tmpDir.appendingPathComponent("should_never_spawn.marker")
+            defer { try? fm.removeItem(at: tmpDir) }
+
+            func makeBundle(name: String, bundleId: String, withAsar: Bool) -> URL {
+                let appURL = tmpDir.appendingPathComponent(name)
+                let macosURL = appURL.appendingPathComponent("Contents/MacOS")
+                let resURL = appURL.appendingPathComponent("Contents/Resources")
+                try? fm.createDirectory(at: macosURL, withIntermediateDirectories: true)
+                try? fm.createDirectory(at: resURL, withIntermediateDirectories: true)
+                let plist = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+                <plist version="1.0"><dict>
+                  <key>CFBundleExecutable</key><string>Antigravity</string>
+                  <key>CFBundleIdentifier</key><string>\(bundleId)</string>
+                  <key>CFBundleName</key><string>Antigravity</string>
+                  <key>CFBundlePackageType</key><string>APPL</string>
+                </dict></plist>
+                """
+                try? plist.write(to: appURL.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+                let exeURL = macosURL.appendingPathComponent("Antigravity")
+                try? "#!/bin/sh\necho spawned > '\(markerURL.path)'\nexit 0\n".write(to: exeURL, atomically: true, encoding: .utf8)
+                try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exeURL.path)
+                if withAsar {
+                    try? "asar".write(to: resURL.appendingPathComponent("app.asar"), atomically: true, encoding: .utf8)
+                }
+                return appURL
+            }
+
+            let packagedAgy = makeBundle(name: "PackagedAgy.app", bundleId: "com.google.antigravity", withAsar: true)
+            let rRisk = DesktopActor.launchApp(
+                appName: "Antigravity",
+                appPath: packagedAgy.path,
+                noActivate: true,
+                allowSelfActivate: false,
+                waitComposer: true
+            )
+            let fakeImpostor = makeBundle(name: "FakeAntigravity.app", bundleId: "com.fake.impostor", withAsar: false)
+            let rFake = DesktopActor.launchApp(
+                appName: "Antigravity",
+                appPath: fakeImpostor.path,
+                noActivate: false,
+                allowSelfActivate: true,
+                waitComposer: true
+            )
+            let wrongPidResolved = WindowInspector.resolveApp(name: "Antigravity", pid: ProcessInfo.processInfo.processIdentifier)
+
+            // 验证旧长驻 MCP 误写 autoResendAllowed=true 的冷启夺焦记录在监控台仍归为 deferred_manual（不诱导自动重发）
+            let isoSyn = tmpDir.appendingPathComponent("syn-home")
+            let tdir = isoSyn.appendingPathComponent("dispatches/11223344556677889900aabbccddeeff")
+            try? fm.createDirectory(at: tdir, withIntermediateDirectories: true)
+            let legacyObj: [String: Any] = [
+                "task": "11223344556677889900aabbccddeeff",
+                "mode": "desktop",
+                "callerAgent": "codex",
+                "callerSession": "c1",
+                "targetAgent": "agy",
+                "targetSession": "a1",
+                "status": "deferred_no_flash",
+                "deliveryState": "deferred",
+                "detail": "cold_start_failed:launch_focus_stolen_no_flash",
+                "focusStolen": true,
+                "autoResendAllowed": true,
+                "binding": ["anchor": 1],
+                "updatedAt": Int(Date().timeIntervalSince1970),
+            ]
+            if let d = try? JSONSerialization.data(withJSONObject: legacyObj) {
+                try? d.write(to: tdir.appendingPathComponent("task.json"))
+            }
+            let unverifiedDir = isoSyn.appendingPathComponent("dispatches/223344556677889900aabbccddeeff00")
+            try? fm.createDirectory(at: unverifiedDir, withIntermediateDirectories: true)
+            let unverifiedObj: [String: Any] = [
+                "task": "223344556677889900aabbccddeeff00",
+                "mode": "desktop",
+                "callerAgent": "codex",
+                "callerSession": "c1",
+                "targetAgent": "agy",
+                "targetSession": "a1",
+                "status": "deferred_no_flash",
+                "deliveryState": "deferred",
+                "detail": "cold_start_failed:focus_evidence_unverified",
+                "noFlash": true,
+                "coldStart": ["ok": true, "focusStolen": false],
+                "autoResendAllowed": true,
+                "binding": ["anchor": 1],
+                "updatedAt": Int(Date().timeIntervalSince1970) - 1,
+            ]
+            if let d = try? JSONSerialization.data(withJSONObject: unverifiedObj) {
+                try? d.write(to: unverifiedDir.appendingPathComponent("task.json"))
+            }
+            let prevSyn = getenv("SYNAPSE_HOME").map { String(cString: $0) }
+            setenv("SYNAPSE_HOME", isoSyn.path, 1)
+            let loadedAll = DispatchTaskSummary.loadRecentFast(limit: 10)
+            let loadedLegacy = loadedAll.first(where: { $0.task == "11223344556677889900aabbccddeeff" })
+            let loadedUnverified = loadedAll.first(where: { $0.task == "223344556677889900aabbccddeeff00" })
+            if let s = prevSyn { setenv("SYNAPSE_HOME", s, 1) } else { unsetenv("SYNAPSE_HOME") }
+
+            let okR12 = !rRisk.ok
+                && rRisk.detail == "preflight_cold_start_focus_risk_no_flash"
+                && !rRisk.launched
+                && !rRisk.focusStolen
+                && !rRisk.activationObserved
+                && ((rRisk.guidance ?? "").contains("Antigravity"))
+                && !rFake.ok
+                && rFake.detail == "bundle_mismatch"
+                && !rFake.launched
+                && rFake.observedBundleId == "com.fake.impostor"
+                && wrongPidResolved == nil
+                && !fm.fileExists(atPath: markerURL.path)
+                && loadedLegacy?.recoveryState == "deferred_manual"
+                && loadedUnverified?.recoveryState == "deferred_manual"
+            check(
+                "cold_start_prelaunch_risk_and_impostor_guards",
+                okR12,
+                "risk=\(rRisk.detail) fake=\(rFake.detail) marker=\(fm.fileExists(atPath: markerURL.path)) rec=\(loadedLegacy?.recoveryState ?? "nil") unv=\(loadedUnverified?.recoveryState ?? "nil")"
+            )
+        }
+
+        // 25. R13 任务监控台真实交互回归（3 项分组/旧配置只读回退/39+9 唯一会话计数/最近 3 条与查看更早/状态筛选/精准搜索/原位单开只读详情/归档隔离/680-820-920 布局）
+        do {
+            let r13Res = MainConsoleWindowController.selfTestR13TaskMonitorInteractive()
+            check("r13_task_monitor_interactive_grouping_history_filter_detail_and_archive", r13Res.0, r13Res.1)
+            let read = MainConsoleWindowController.selfTestMonitorRead()
+            check("task_monitor_mark_read_scope_persistence_and_new_alert", read.0, read.1)
+        }
+
+        // 26. R16 仅 MCP 宿主桥接可折叠热度网格交互、零旧术语与 680/820/920 几何校验、真实隔离单格桥接/取消及 205 任务/105 对话无上限快读搜索回归
+        do {
+            let r14Res = MainConsoleWindowController.selfTestR14HostBridgeAndUnboundedMonitor()
+            check("r14_host_bridge_interactive_and_unbounded_monitor", r14Res.0, r14Res.1)
+        }
+
+        // 27. R16 仅 MCP 宿主桥接模型兼容旧快照、仅 MCP 预览过滤与中英文安全撤销弹窗验证
+        do {
+            let r16Res = MainConsoleWindowController.selfTestR16MCPOnlyBridgeModelAndAlerts()
+            check("r16_mcp_only_bridge_model_alerts_and_zero_legacy_terms", r16Res.0, r16Res.1)
+        }
+
+        do {
+            let result = MainConsoleWindowController.selfTestAppDelivery()
+            check("agy_app_delivery_explicit_consent_scope_and_readiness", result.0, result.1)
+        }
+
+        // 展开任务时按已确认的请求和回复只读回查，不能消费原调用或借用下一轮的正文。
+        do {
+            let fm = FileManager.default
+            let home = fm.temporaryDirectory.appendingPathComponent("synapse-reply-\(UUID().uuidString)")
+            let brain = home.appendingPathComponent("brain").resolvingSymlinksInPath()
+            let prevHome = getenv("SYNAPSE_HOME").map { String(cString: $0) }
+            let prevBrain = getenv("AGY_BRAIN_DIR").map { String(cString: $0) }
+            defer {
+                if let v = prevHome { setenv("SYNAPSE_HOME", v, 1) } else { unsetenv("SYNAPSE_HOME") }
+                if let v = prevBrain { setenv("AGY_BRAIN_DIR", v, 1) } else { unsetenv("AGY_BRAIN_DIR") }
+                try? fm.removeItem(at: home)
+            }
+            setenv("SYNAPSE_HOME", home.path, 1)
+            setenv("AGY_BRAIN_DIR", brain.path, 1)
+            let tid = String(repeating: "a", count: 32), sid = UUID().uuidString.lowercased()
+            let dir = SynapseConfigStore.dispatchesURL.appendingPathComponent(tid)
+            let file = dir.appendingPathComponent("task.json")
+            let logs = brain.appendingPathComponent("\(sid)/.system_generated/logs")
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: logs, withIntermediateDirectories: true)
+            let transcript = logs.appendingPathComponent("transcript_full.jsonl").resolvingSymlinksInPath()
+            let marker = "[synapse:\(tid)]\n\n", request = marker + "测试"
+            let answer = "ACK-RESULT\n第二行 demo@example.org"
+            let sha = TaskSummaryExtractor.sha256Hex
+            let task: [String: Any] = [
+                "task": tid, "targetAgent": "agy", "targetSession": sid, "event": "stop", "status": "done",
+                "marker": marker, "sha256": sha(request), "replySequence": 42, "replySha256": sha(answer),
+                "binding": ["transcript": transcript.path, "anchor": 40] as [String: Any],
+                "returnVia": "inline", "inlineReturned": false
+            ]
+            let start: [String: Any] = ["step_index": 40, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "status": "DONE", "content": "<USER_REQUEST>\r\n\(request)\r\n</USER_REQUEST>"]
+            let end: [String: Any] = ["step_index": 42, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "content": "\(answer)\n"]
+            func row(_ base: [String: Any], _ changes: [String: Any]) -> [String: Any] {
+                base.merging(changes) { _, new in new }
+            }
+            func matches(_ rows: [[String: Any]], _ changes: [String: Any] = [:], visible: Bool = false) throws -> Bool {
+                let original = try JSONSerialization.data(withJSONObject: row(task, changes))
+                try original.write(to: file)
+                var bytes = Data()
+                for line in rows {
+                    bytes.append(try JSONSerialization.data(withJSONObject: line))
+                    bytes.append(10)
+                }
+                try bytes.write(to: transcript)
+                let detail = DispatchTaskSummary.loadTaskDetailReadOnly(taskId: tid)
+                let intact = try Data(contentsOf: file) == original && Data(contentsOf: transcript) == bytes
+                let displayed = detail.resultVerification == .verified && detail.resultText == "ACK-RESULT\n第二行 [REDACTED]"
+                return intact && (visible ? displayed : detail.resultText == nil && detail.resultVerification != .verified)
+            }
+            let callback: [String: Any] = ["step_index": 41, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                                          "status": "DONE", "content": "child finished"]
+            let proof = sha("41:\(sha("child finished"))\n")
+            let ok = try matches([start, end, row(start, ["step_index": 43]), row(end, ["step_index": 44, "content": "another"])], visible: true)
+                && matches([start, callback, end], ["callbackSha256": proof], visible: true)
+                && matches([start, callback, end])
+                && matches([start, row(callback, ["content": "different"]), end], ["callbackSha256": proof])
+                && matches([start, row(start, ["step_index": 41]), end])
+                && matches([start, start, end]) && matches([start, end, end])
+                && matches([start, end, row(end, ["step_index": 43, "content": "changed"])])
+                && matches([start, end], ["targetSession": UUID().uuidString.lowercased()])
+                && matches([start, end], ["status": "cancelled"]) && matches([start, end], ["executionIssue": "failure"])
+                && matches([start, end], ["sha256": sha("wrong")]) && matches([start, end], ["replySha256": sha("wrong")])
+                && matches([start, row(end, ["tool_calls": [["name": "test"]]])])
+            check("agy_verified_reply_read_only_in_task_detail", ok)
+        } catch {
+            check("agy_verified_reply_read_only_in_task_detail", false, String(describing: error))
         }
 
         // 28. R16-live 写前截止/取消/调用方失联/严格跨进程锁失败与 GUIServer 串行队列守卫自测
@@ -1502,8 +2727,10 @@ if command == "--selftest" {
 }
 
 if command == "--render-console" {
-    let outDir = args.count >= 2 ? args[1] : "/tmp/synapse-console-render"
-    let ok = MainConsoleWindowController.renderSnapshots(outDir: outDir)
+    let expandedFlag = args.contains("--expanded")
+    let positional = args.dropFirst().filter { !$0.hasPrefix("--") }
+    let outDir = positional.first ?? "/tmp/synapse-console-render"
+    let ok = MainConsoleWindowController.renderSnapshots(outDir: outDir, includeExpanded: expandedFlag)
     exit(ok ? 0 : 1)
 }
 

@@ -35,6 +35,12 @@ bash scripts/run_e2e.sh
 
 错会话等待和原会话热态的三条 MCP 响应时限用例，先用 `--fixture-ready` 单独检查临时生成的模拟程序。它必须在 8 秒内正常启动，不能写事件或改变宿主状态。然后才从真实 `synapse_send` 请求发出开始计时，仍要求 2 秒内返回。预检、投递、等待任务持久化和后台进程启动都算在响应耗时里。这项指标不覆盖首次启动真实桌面 App。
 
+### 监控台提醒
+
+原生自测 `task_monitor_mark_read_scope_persistence_and_new_alert` 在临时目录加载真实格式的任务和对话，通过 AppKit 控件验证单条已读、重新关注、批量已读和撤销。它同时检查折叠记录、搜索与状态筛选、归档隔离、跨分组同步、无关联任务的消息、重载后保留已读，以及同一时间戳下错误或投递尝试变化时重新提醒。布局自测覆盖中英文和 680、820、920 三种窗口宽度。
+
+已读状态单独保存在 `$SYNAPSE_HOME/monitor-read.json`，默认位于 `~/.agent-synapse/`。按任务或独立消息身份匹配本次异常，仅保存标识和状态指纹。测试逐字节核对操作前后的任务与对话文件，确保没有改写执行结果或回执。模拟用户目录与真实数据隔离。
+
 ### 反重力托管通道
 
 常规回归包含以下隔离测试。单独复跑可执行 `python3 -B -m unittest -v tests.test_agy_sidecar_config tests.test_agy_sidecar tests.test_agy_sidecar_delivery`。测试在临时用户目录中启动本地进程，使用模拟的 `agentapi` 和会话记录，无须真机登记或账号。
@@ -145,6 +151,7 @@ bash scripts/run_e2e.sh --electron-offline "$fixture_dir/Electron.app" --report 
 | R17 真实层验证器、运行态过期检测、历史实收审计与双页面/重挂差异回归 | `test_r17_host_verifier_and_runtime.py`、`native_delivery_cases.swift`、`../native/Sources/main.swift`、`electron_readback/` | 真实宿主只读验证器（`synapse/host_verifier.py` + `scripts/verify_real_host.py`）四态判定与全量严格证据负例（缺证据、缺锚点/锚点与计数矛盾、负计数、缺正文哈希、0 次提交、缺基线位置、缺附件状态、缺前台/串窗/残文显式布尔、串会话、重复、残文、旧数据、仅返回码/仅清空、版本过期、抢前台、8 宿主覆盖诚实清单）；原生 `runtime-info` 二进制哈希过期检测与独立只读队列；真实隔离 MCP 子进程 `0600` 指纹注册、磁盘源码改动过期检测、混用与进行中禁打断及旧版未自省进程诚实标注；历史实收零写盘只读归因与 `manual_required` `recoveryCount` 幂等防刷盘；以及双页面隐藏/离屏 `AXWebArea` 裁剪防 `no_composer_found`、重挂 `dryRun` 在 `AXWebArea` 焦点 + `0,0` 光标 `AXSelectedText=noValue`/`AXStringForRange` 与长会话异步滞后回读对照（`electron_readback/run.swift` 始终校验 `remount_case` 独立编译） |
 | 路由硬边界、冷启动、外部隔离与多轮对话 | `test_r10_routing_conversations.py` | 用户配置强制生效（零越权进程/零降级、阻塞时结果仍可读）、`app_not_running` 受控冷启动等待输入框就绪与 `--no-launch` 退避、冷启错宿主/缺证明零写入、未投递 `prepared` 拒 `confirm`、无提交证明超时/写中止拒认外部同文（含 `startup` 恢复与时间线同步）、单向复核 `task.json` 与对话同步、同键前置占位去重与冲突拦截、Codex `composer` 轮次逆转义范围限定、精简自动回传（`<=80` UTF-16 单元，保留来源/任务号/只读提取与权限校验）与写前冲突/写中中断保护、单向通知箭头方向修正（发送方 → 收件人）、`SYNAPSE_NOTIFICATION_SINK` 测试通知隔离（含 `osascript` 兜底）、同次投递临时兜底唯一 ID 去重、迟到权威实收定向撤回与撤回失败在单向/任务/恢复三处按同 ID 重试，以及同一对话三轮往返、并行双话题隔离、任务回传归属、复验与非参与方拒读 |
 | 原生投递决策 | `run_native_decision_tests.py`、`native_delivery_cases.swift` | AX、定向 PID、SkyLight 和微闪。覆盖 R10 跨应用输入零误拦（其他前台应用忙/点击/按键时后台目标正常投递；目标在前台忙或并发输入必停；目标改稿必停）、精简自动回传单次 `AXSetValue` 写入与 SkyLight 4 块后台提交、写前切入目标零残文退避（`deferred_busy`）、写中切入与混入用户草稿严禁盲删与继续提交、隐藏窗口保护、非当前侧栏无抬窗 SkyLight 切换提交，以及 `--strict-atomic` 写前退避、`--dry-run` 只读预检与 `--no-submit` 分块/清理核验 |
+| 原生引擎、监控台与宿主桥接交互 | `../native/Sources/main.swift`、`../native/Sources/MenuBarApp.swift`、`../native/Sources/SynapseStore.swift`、`test_r14_host_bridge.py` | 按键、窗口过滤、剪贴板快照、空闲等待、配置、参数解析、Unix Socket 换行帧、菜单栏正三角图标像素校验、菜单栏与侧栏「任务监控台」永久无活跃数字角标与占位、原生通知按唯一 ID 去重与 `dismiss-notify` 定向撤回及 `SYNAPSE_NOTIFICATION_SINK` 隔离、跨适配器 SHA-256 锚点摘要恢复、53 字长标题、AGY/Codex/OpenCode 真实会话名与重命名同步、R8 只读恢复诊断、任务监控台双阶段首屏快读/增量富化/并发过期回调丢弃、R13 真实 AppKit 交互回归（3 项分组/旧配置只读回退/39+9 唯一会话计数/App 与 CLI 及同名混合归档隔离/点击组头与 Space/最近 3 条与查看更早/轻量状态筛选/精准搜索不刷屏/原位单开只读详情/按对话单侧归档与回复/680-820-920 零重叠几何校验），以及仅 MCP 宿主桥接单一真源（纯本地 `.app`/CLI 检测绝不靠残留配置推断且零启动外部进程、0/1/部分/8 家全安装对照、动态分母、零宿主清晰空态与禁用批量、未安装零占位零写入、刷新动态增删、社区热度相对顺序平铺网格、单宿主「桥接 / 取消桥接」与精确影响预览、仅有旧 Skill 判未桥接、旧 Skill 损坏/软链不阻断 MCP 接入，保留历史/自建/共享/损坏配置保护与历史旧 MCP 二次确认）和 205 任务/105 对话无上限快读搜索验证 |
 | 原 App 请求内直返终答 | `test_inband_return.py` | 现有 17 个 MCP 工具零新增、仅 `synapse_prepare` 声明 `returnVia`（默认 `auto`，兼容显式 `inline` / `wake`；`synapse_run` 不声明且显式传 `inline`/非法值在协议调用前拒绝，`prepare` 显式 `false`/空串/`null` 拒绝不静默退回 `wake`）、`result(waitSeconds)` CLI/MCP 一致性、真实公共入口下正常/切入/原有草稿/附件/延迟结束/AGY 进度标 `DONE` 但后台仍在跑全场景发起端 0 输入框动作/0 残文/0 通知/0 CLI 或队列降级、离线恢复区分已就绪待取（`inline_ready`, `inlineReturned=false`）与经归属+内容校验后已返回（`returned_inline`, `inlineReturned=true`，未读/非本人/`reply_changed` 绝不标已返且不写输入框，合法读取后对话同步且重复读取不追加）、超时返回 `waiting=true` 续等、取消不持锁阻塞、出错/插入消息/并发多读者/未投递拒绝，以及不支持组合拒绝与显式 `wake` 通道兼容性 |
 | 默认无残文、冷启动定位与 8 宿主禁用/MCP 安全接入收口 | `test_last_mile_closing.py`、`test_r13_coldstart_receipt.py`、`native_delivery_cases.swift`、`../native/Sources/main.swift` | 普通用户未传 `returnVia`/`wakeMode` 时默认 `auto` 原请求直返（并发多读者+watcher 竞态严格单次 `firstInlineReturn`）及未等待异步完成优先 `bound_session` 原子回环、共享 GUI 编辑器写前安全退避提醒并保留可领结果；生产冷启动决策引擎 `DesktopActor.evaluateAndExecuteLaunch` 全反例回归（打包版 `Antigravity` 未运行与无窗常驻在严格禁切窗下拉起前风险拦截 `0` 启动/`0` 夺焦、热态唯一实收、检查中途进程消失回退、同名假宿主 `CFBundleIdentifier` 拉起前拒绝、非严格模式保留冷启、非目标宿主严格冷启正常、隐藏态激活与就绪后延迟激活立即中止、超时/丢回执 `autoResendAllowed=false`、严格冷启双布尔 `focusStolen=false && activationObserved=false` 硬门槛及缺失/非布尔/前后前台或启动元数据矛盾全部拦截并区分「未能核实 `focus_evidence_unverified`」与「确实抢焦 `cold_start_focus_stolen_no_flash`」，以及旧长驻 MCP 误写 `autoResendAllowed=true` 防重复投递兼容）、25 字符截断窗口标题经 `AXWebArea` 消重、冷启首页无抬窗后台切侧栏与独立编译真实 AppKit 宿主零夺焦冷启动；全量 8 宿主真实格式新装与无账本历史旧格式（零环境变量值预览 + 默认取消二次确认 + 精确版本绑定令牌）、非布尔参数写前硬拒绝、单快照防并发丢写、破损账本拒覆写、账本落盘失败事务回滚、`.synapse-bak` 保新增设置与保归属安全合并恢复、`zcode-plan` 工具描述收敛与 MCP 启动恢复防抖 |
 
@@ -171,3 +178,7 @@ bash scripts/run_e2e.sh --electron-offline "$fixture_dir/Electron.app" --report 
 ## 旧版数据目录
 
 后台启动用例覆盖由旧版 App 创建的 `0755` 外层目录。复验时检查目录模式保持不变、恢复锁仅本人可读写、任务子目录仍为私有。其他用户可写的外层目录或非私有锁文件须拒绝恢复。
+
+## 离线验收文档配图
+
+使用独立的 `HOME`、`CFFIXED_USER_HOME`、`SYNAPSE_HOME` 和 `SYNAPSE_GUI_SOCKET`，运行 `dist/synapse-gui --render-console <输出目录> --expanded`。默认使用演示任务。中文路由、监控台和权限页按高分直接绘制，同时导出 680 / 820 / 920 中英文监控台的默认最近 3 条、历史展开（`-expanded.png`）、原位只读详情（`-detail.png`）以及权限页仅 MCP 宿主桥接的本机部分子集（`bridge-*-local-subset-*.png`）、0 宿主空态（`bridge-zh-820-empty-zero.png`）、单宿主态（`bridge-zh-820-single-host.png`）和 8 家全安装对照（`bridge-<lang>-<w>-*.png`）。README 中三张图都居中显示为 680 像素宽，点击可查看完整 PNG。检查清晰度、标题、计数、分母一致性、图标、详情文本折行、桥接网格顺序和「桥接 / 取消桥接」按钮（不含缺 Skill、补齐、清理已托管术语），再核对中英文三档宽度下全部视图零重叠。
