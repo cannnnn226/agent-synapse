@@ -7,11 +7,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import selectors
 import shutil
+import signal
 import sqlite3
 import subprocess
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -19,7 +21,7 @@ from typing import Any, Callable, Optional
 from . import config as cfg_mod
 
 UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
-CODEX_SESSION_RE = re.compile(r"session id:\s*([0-9a-f-]{36})", re.I)
+CODEX_SESSION_RE = re.compile(r"^session id:[ \t]*(" + UUID_RE.pattern + r")[ \t]*$", re.I | re.M)
 
 ACP_PROTOCOL_VERSION = 1
 
@@ -70,30 +72,66 @@ def detect_protocol_runtimes(cfg: Optional[dict[str, Any]] = None) -> dict[str, 
     """探测本机可用的免权限协议/CLI 运行时（完全不触碰桌面权限）。"""
     config = cfg if cfg is not None else cfg_mod.load_config()
     acp_cmds = config.get("acpCommands") if isinstance(config.get("acpCommands"), dict) else {}
+    enforced = cfg_mod.is_explicit_config_present()
     acpx_bin = which_agent("acpx")
     runtimes: dict[str, Any] = {}
-    all_names = sorted(set(BUILTIN_CLI_BINARIES.keys()) | set(acp_cmds.keys()) | {"zcode"})
+    all_names = sorted(cfg_mod.BUILTIN_AGENT_WAKE_MODES.keys() | BUILTIN_CLI_BINARIES.keys() | acp_cmds.keys())
     for name in all_names:
         bin_name = BUILTIN_CLI_BINARIES.get(name)
         cli_path = which_agent(bin_name) if bin_name else None
         custom_acp = acp_cmds.get(name)
+        if not cfg_mod._valid_acp_command(custom_acp):
+            custom_acp = None
         builtin_acp = [cli_path, *BUILTIN_ACP_SUBCOMMANDS[name]] if (cli_path and name in BUILTIN_ACP_SUBCOMMANDS) else None
         effective_acp = custom_acp or builtin_acp
-        can_acpx = bool(acpx_bin and name in ACPX_SUPPORTED)
-        if effective_acp:
-            rec = "acp"
-        elif can_acpx:
-            rec = "acpx"
-        elif cli_path:
-            rec = "cli"
-        else:
-            rec = "desktop_app"
+        acp_issue = ""
+        if custom_acp:
+            # 带相对目录的程序依赖任务 cwd，不能按探测进程的当前目录断言可执行。
+            exe = custom_acp[0]
+            if os.path.dirname(exe) and not os.path.isabs(exe):
+                acp_issue = "acp_command_requires_cwd"
+            elif not (shutil.which(exe) if os.path.isabs(exe) else which_agent(exe)):
+                acp_issue = "missing_acp_executable"
+        elif not effective_acp:
+            acp_issue = "missing_acp_command"
+        acpx_issue = "" if acpx_bin else "missing_acpx"
+        if name not in ACPX_SUPPORTED:
+            acpx_issue = "unsupported_acpx_agent"
+        # 探测到可执行文件不代表路由允许使用它。推荐方式与 run 的 auto 使用相同策略。
+        policy = cfg_mod.evaluate_route_policy(
+            name, requested_transport="auto", entry_kind="protocol_run", cfg=config, enforce=enforced,
+        )
+        mode = policy["effectiveMode"]
+        rec = None
+        unavailable = ""
+        if policy["allowed"]:
+            if mode != "cli" and effective_acp:
+                # 已指定的 ACP 命令优先。缺程序时也不推荐另一执行器。
+                unavailable = acp_issue
+                if not unavailable:
+                    rec = "acp"
+            elif mode != "cli" and not acpx_issue:
+                rec = "acpx"
+            elif mode == "acp":
+                unavailable = acp_issue
+            elif cli_path:
+                rec = "cli"
+            else:
+                unavailable = f"missing_{name}" if bin_name else "unsupported_cli_agent"
         runtimes[name] = {
             "cliBinary": cli_path,
+            "supportsCliRun": name in BUILTIN_CLI_BINARIES,
+            "supportsCliWake": name in cfg_mod.CLI_CAPABLE_AGENTS,
             "acpCommand": effective_acp,
-            "acpxAvailable": can_acpx,
-            "zeroPermissionCapable": bool(effective_acp or can_acpx or cli_path),
+            "supportsAcpRun": bool(custom_acp or name in BUILTIN_ACP_SUBCOMMANDS),
+            "acpAvailable": not acp_issue,
+            "supportsAcpx": name in ACPX_SUPPORTED,
+            "acpxAvailable": not acpx_issue,
+            "acpxIssue": acpx_issue,
+            "zeroPermissionCapable": bool(not acp_issue or not acpx_issue or cli_path),
             "recommendedTransport": rec,
+            "protocolRunUnavailableReason": unavailable,
+            "protocolRunBlockedReason": policy["blockedReason"],
         }
     return {
         "acpx": acpx_bin,
@@ -139,6 +177,94 @@ def _extract_acp_prompt_result_text(result: dict[str, Any]) -> str:
     return ""
 
 
+def _resolve_acp_stop_reason(result: dict[str, Any]) -> tuple[str, str]:
+    """校验 ACP prompt 终态停止原因，拒绝缺失、非字符串、纯空白或双键矛盾。"""
+    present = [result[key] for key in ("stopReason", "stop_reason") if key in result]
+    if not present:
+        return "", "acp_missing_stop_reason"
+    for value in present:
+        if not isinstance(value, str) or not value.strip():
+            return "", "acp_invalid_stop_reason"
+    if len(set(present)) > 1:
+        return "", "acp_conflicting_stop_reason"
+    return present[0], ""
+
+
+class _AcpPipes:
+    """POSIX 管道共用一个截止时间，同时读 stderr，避免对端阻塞在写诊断信息。"""
+
+    def __init__(self, proc: subprocess.Popen[str], timeout: float):
+        self.proc = proc
+        self.deadline = time.monotonic() + timeout
+        self.buffer = bytearray()
+        self.errors = bytearray()
+        self.selector = None
+        if os.name == "posix":
+            self.selector = selectors.DefaultSelector()
+            try:
+                for pipe in (proc.stdout, proc.stderr):
+                    self.selector.register(pipe, selectors.EVENT_READ)
+                os.set_blocking(proc.stdin.fileno(), False)
+            except BaseException:
+                self.selector.close()
+                raise
+
+    def close(self) -> None:
+        if self.selector is not None:
+            self.selector.close()
+
+    def _pump(self, outgoing: Optional[memoryview] = None) -> int:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("acp_timeout")
+        written = 0
+        for key, _ in self.selector.select(remaining):
+            if key.fileobj is self.proc.stdin:
+                with suppress(BlockingIOError):
+                    written = os.write(key.fd, outgoing)
+                continue
+            data = os.read(key.fd, 65536)
+            if key.fileobj is self.proc.stderr:
+                self.errors.extend(data[:240 - len(self.errors)])
+                if not data:
+                    self.selector.unregister(key.fileobj)
+            elif data:
+                self.buffer.extend(data)
+            else:
+                self.selector.unregister(key.fileobj)
+        return written
+
+    def send(self, msg: dict[str, Any]) -> None:
+        line = json.dumps(msg, ensure_ascii=False) + "\n"
+        if self.selector is None:
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+            return
+        pending = memoryview(line.encode("utf-8"))
+        self.selector.register(self.proc.stdin, selectors.EVENT_WRITE)
+        try:
+            while pending:
+                pending = pending[self._pump(pending):]
+        finally:
+            self.selector.unregister(self.proc.stdin)
+
+    def readline(self) -> str:
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("acp_timeout")
+        if self.selector is None:
+            return self.proc.stdout.readline()
+        start = 0
+        while True:
+            end = self.buffer.find(b"\n", start)
+            if end >= 0 or self.proc.stdout not in self.selector.get_map():
+                size = end + 1 if end >= 0 else len(self.buffer)
+                line = self.buffer[:size]
+                del self.buffer[:size]
+                return line.decode("utf-8")
+            start = len(self.buffer)
+            self._pump()
+
+
 def run_acp_stdio(
     cmd: list[str],
     prompt: str,
@@ -169,6 +295,7 @@ def run_acp_stdio(
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            start_new_session=os.name == "posix",
         )
     except Exception as exc:
         return ProtocolRunResult(ok=False, transport="acp", text="", error=f"spawn_failed:{type(exc).__name__}")
@@ -177,30 +304,23 @@ def run_acp_stdio(
     req_id = 0
     chunks: list[str] = []
     working_notified = False
-    deadline = time.monotonic() + max(5.0, timeout)
+    active_session = ""
+    pipes = None
 
     def send_rpc(method: str, params: dict[str, Any]) -> int:
         nonlocal req_id
         req_id += 1
         msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
-        proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
-        proc.stdin.flush()
+        pipes.send(msg)
         return req_id
 
     def wait_response(expected_id: int) -> dict[str, Any]:
         nonlocal working_notified
         while True:
-            if time.monotonic() > deadline:
-                raise TimeoutError("acp_timeout")
-            line = proc.stdout.readline()
+            line = pipes.readline()
             if not line:
                 rc = proc.poll()
-                stderr_tail = ""
-                try:
-                    if proc.stderr is not None:
-                        stderr_tail = proc.stderr.read().strip()[:240]
-                except Exception:
-                    pass
+                stderr_tail = pipes.errors.decode("utf-8", "replace").strip()
                 raise RuntimeError(f"acp_eof:rc={rc}:{stderr_tail}")
             s = line.strip()
             if not s or not s.startswith("{"):
@@ -216,6 +336,10 @@ def run_acp_stdio(
             if "method" in obj and "id" not in obj:
                 if obj.get("method") == "session/update":
                     params = obj.get("params") or {}
+                    if not active_session or not isinstance(params, dict):
+                        continue
+                    if any(params.get(key, active_session) != active_session for key in ("sessionId", "session_id")):
+                        continue
                     update = params.get("update") if isinstance(params.get("update"), dict) else params
                     if not working_notified:
                         working_notified = True
@@ -233,8 +357,7 @@ def run_acp_stdio(
                     "id": obj["id"],
                     "error": {"code": -32601, "message": "client_method_not_supported_in_headless_acp"},
                 }
-                proc.stdin.write(json.dumps(reply) + "\n")
-                proc.stdin.flush()
+                pipes.send(reply)
                 continue
 
             if obj.get("id") == expected_id:
@@ -243,9 +366,12 @@ def run_acp_stdio(
                     msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
                     raise RuntimeError(f"acp_rpc_error:{msg}")
                 res = obj.get("result")
-                return res if isinstance(res, dict) else {}
+                if not isinstance(res, dict):
+                    raise RuntimeError("acp_invalid_result")
+                return res
 
     try:
+        pipes = _AcpPipes(proc, timeout)
         # 1. initialize
         init_id = send_rpc(
             "initialize",
@@ -276,8 +402,22 @@ def run_acp_stdio(
         )
         prompt_res = wait_response(prompt_id)
 
+        if any(prompt_res.get(key, active_session) != active_session for key in ("sessionId", "session_id")):
+            raise RuntimeError("acp_session_mismatch")
+        stop_reason, stop_error = _resolve_acp_stop_reason(prompt_res)
+        if stop_error:
+            return ProtocolRunResult(
+                False,
+                "acp",
+                "",
+                session_id=active_session,
+                stop_reason="",
+                error=stop_error,
+            )
+        if stop_reason != "end_turn":
+            return ProtocolRunResult(False, "acp", "", session_id=active_session, stop_reason=stop_reason,
+                                     error="acp_incomplete:" + stop_reason)
         final_text = "".join(chunks).strip() or _extract_acp_prompt_result_text(prompt_res)
-        stop_reason = str(prompt_res.get("stopReason") or prompt_res.get("stop_reason") or "end_turn")
         return ProtocolRunResult(
             ok=bool(final_text),
             transport="acp",
@@ -288,25 +428,25 @@ def run_acp_stdio(
             error="" if final_text else "empty_acp_response",
         )
     except Exception as exc:
-        return ProtocolRunResult(ok=False, transport="acp", text="".join(chunks).strip(), error=str(exc))
+        return ProtocolRunResult(ok=False, transport="acp", text="", error=str(exc))
     finally:
+        if pipes is not None:
+            pipes.close()
+        if os.name == "posix":
+            # 给服务端留出转发中断及回收其独立引擎进程的时间。
+            _stop_cli_group(proc, grace=5.0)
+        else:
+            with suppress(OSError):
+                proc.kill()
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
-            try:
+            with suppress(OSError):
                 if stream is not None:
                     stream.close()
-            except Exception:
-                pass
-        try:
-            proc.terminate()
-            proc.wait(timeout=2)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
 
 
-def _snapshot_latest_session(agent: str) -> set[str]:
+def _snapshot_latest_session(agent: str) -> Optional[set[str]]:
     try:
         if agent == "codex":
             db = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser() / "state_5.sqlite"
@@ -321,23 +461,61 @@ def _snapshot_latest_session(agent: str) -> set[str]:
             proj = Path(os.environ.get("CLAUDE_PROJECTS_DIR") or Path.home() / ".claude/projects").expanduser()
             if proj.is_dir():
                 return {p.stem for p in proj.glob("*/*.jsonl")}
-    except Exception:
-        pass
+    except (OSError, sqlite3.Error, ValueError):
+        return None
     return set()
 
 
-def _detect_created_session(agent: str, before: set[str], stdout: str, stderr: str) -> str:
+def _detect_created_session(agent: str, before: Optional[set[str]], stderr: str) -> str:
     if agent == "codex":
-        m = CODEX_SESSION_RE.search(stderr + "\n" + stdout)
-        if m:
-            return m.group(1)
+        # 正文可能包含任意会话号。只有运行时的唯一诊断回执可以优先于快照。
+        receipts = set(CODEX_SESSION_RE.findall(stderr))
+        if receipts:
+            return next(iter(receipts)) if len(receipts) == 1 else ""
     after = _snapshot_latest_session(agent)
+    if before is None or after is None:
+        return ""
     diff = after - before
-    if len(diff) == 1:
-        return next(iter(diff))
-    if diff:
-        return sorted(diff)[-1]
-    return ""
+    return next(iter(diff)) if len(diff) == 1 else ""
+
+
+def _stop_cli_group(proc: subprocess.Popen[str], grace: float = 0.2) -> None:
+    # 新会话的组号固定为子进程 PID。组长可能已退出，仍须给持有管道的后代发送信号。
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=grace)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        with suppress(OSError):
+            proc.kill()
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=1)
+
+
+def _run_cli_command(
+    cmd: list[str], cwd: str, env: dict[str, str], timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    if os.name != "posix":
+        return subprocess.run(
+            cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        )
+
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=True,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    # Popen 的上下文管理器退出时可能无限等待。这里只关闭本端管道，异常路径单独限时回收。
+    with closing(proc.stdout), closing(proc.stderr):
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            _stop_cli_group(proc)
+            raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def run_cli_prompt(
@@ -347,33 +525,30 @@ def run_cli_prompt(
     session_id: Optional[str] = None,
     timeout: float = 180.0,
     on_working: Optional[Callable[[], None]] = None,
+    transport: str = "auto",
 ) -> ProtocolRunResult:
-    """免桌面权限的原生 CLI / acpx 直接调用（支持 codex / claude / agy / opencode / gemini），自动捕获真实 session_id 以便一键跳转续跑。"""
+    """按指定通道调用原生 CLI 或 acpx。会话归属存在歧义时只返回任务结果。"""
     work_dir = str(Path(cwd or os.getcwd()).expanduser().resolve())
     env = os.environ.copy()
     env["PATH"] = _expanded_path()
     target = agent.strip().lower()
-    before_sessions = set() if session_id else _snapshot_latest_session(target)
-
-    # 若安装了 acpx 且目标支持 acpx，优先用统一 acpx 接口
-    acpx_bin = which_agent("acpx")
-    if acpx_bin and target in ACPX_SUPPORTED:
+    if transport not in {"auto", "cli", "acpx"}:
+        return ProtocolRunResult(False, transport, "", error="invalid_protocol_transport")
+    # 只有 auto 可以选择执行器。acpx exec 无法绑定既有会话。
+    if transport == "acpx" and target not in ACPX_SUPPORTED:
+        return ProtocolRunResult(False, "acpx", "", error="unsupported_acpx_agent")
+    if session_id and (transport == "acpx" or target not in {"claude", "agy"}):
+        return ProtocolRunResult(False, "acpx" if transport == "acpx" else "cli", "",
+                                 error="session_resume_unsupported")
+    acpx_bin = None
+    if not session_id and transport != "cli" and target in ACPX_SUPPORTED:
+        acpx_bin = which_agent("acpx")
+    if transport == "acpx" and not acpx_bin:
+        return ProtocolRunResult(False, "acpx", "", error="missing_acpx")
+    transport = "acpx" if acpx_bin else "cli"
+    if acpx_bin:
         cmd = [acpx_bin, target, "exec", prompt]
-        if on_working:
-            on_working()
-        res = subprocess.run(cmd, cwd=work_dir, env=env, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-        out = (res.stdout or "").strip()
-        detected_sid = session_id or _detect_created_session(target, before_sessions, out, res.stderr or "")
-        return ProtocolRunResult(
-            ok=res.returncode == 0 and bool(out),
-            transport="acpx",
-            text=out,
-            session_id=detected_sid,
-            returncode=res.returncode,
-            error="" if res.returncode == 0 else (res.stderr.strip()[:240] or "acpx_failed"),
-        )
-
-    if target == "codex":
+    elif target == "codex":
         exe = which_agent("codex")
         if not exe:
             return ProtocolRunResult(ok=False, transport="cli", text="", error="missing_codex")
@@ -407,25 +582,46 @@ def run_cli_prompt(
     else:
         return ProtocolRunResult(ok=False, transport="cli", text="", error="unsupported_cli_agent")
 
+    before_sessions = set() if session_id else _snapshot_latest_session(target)
     if on_working:
         on_working()
     try:
-        res = subprocess.run(cmd, cwd=work_dir, env=env, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        res = _run_cli_command(cmd, work_dir, env, timeout)
     except subprocess.TimeoutExpired:
-        return ProtocolRunResult(ok=False, transport="cli", text="", error="cli_timeout")
+        return ProtocolRunResult(ok=False, transport=transport, text="", error=f"{transport}_timeout")
     except Exception as exc:
-        return ProtocolRunResult(ok=False, transport="cli", text="", error=f"cli_error:{type(exc).__name__}")
+        return ProtocolRunResult(ok=False, transport=transport, text="", error=f"{transport}_error:{type(exc).__name__}")
 
     out = (res.stdout or "").strip()
-    detected_sid = session_id or _detect_created_session(target, before_sessions, out, res.stderr or "")
+    ok = res.returncode == 0 and bool(out)
+    detected_sid = session_id or ""
+    if ok and not detected_sid:
+        detected_sid = _detect_created_session(target, before_sessions, res.stderr or "")
     return ProtocolRunResult(
-        ok=res.returncode == 0 and bool(out),
-        transport="cli",
-        text=out,
+        ok=ok,
+        transport=transport,
+        text=out if ok else "",
         session_id=detected_sid,
         returncode=res.returncode,
-        error="" if (res.returncode == 0 and out) else (res.stderr.strip()[:240] or "cli_failed"),
+        error="" if ok else (res.stderr.strip()[:240] or f"{transport}_failed"),
     )
+
+
+def _custom_acp_command(target: str, acp_cmd: Optional[list[str]], cfg: dict[str, Any]) -> Optional[list[str]]:
+    commands = cfg.get("acpCommands")
+    configured = commands.get(target) if isinstance(commands, dict) else None
+    return acp_cmd or (configured if isinstance(configured, list) else None)
+
+
+def unsupported_gemini_acp_session(
+    target: str, session_id: Optional[str], transport: str, acp_cmd: Optional[list[str]], cfg: dict[str, Any],
+) -> bool:
+    """内置 Gemini 每次启动独立的 stdio 服务，另一个进程中的会话 ID 在此连接上无效。"""
+    if target != "gemini" or not session_id or transport not in {"acp", "auto"}:
+        return False
+    cmd = _custom_acp_command(target, acp_cmd, cfg)
+    # 自定义服务可以绑定原连接。显式重填内置命令仍受同一限制。
+    return not cmd or ("--acp" in cmd[1:] and cmd[0] in ("gemini", which_agent("gemini")))
 
 
 def execute_protocol_prompt(
@@ -437,17 +633,24 @@ def execute_protocol_prompt(
     session_id: Optional[str] = None,
     timeout: float = 180.0,
     on_working: Optional[Callable[[], None]] = None,
+    *,
+    allow_acpx: bool = False,
 ) -> ProtocolRunResult:
-    """统一零权限协议执行入口：auto 自动按 显式 acp_cmd > 配置 acpCommands > acpx > 原生 CLI 选择。"""
+    """按已核准的通道执行。仅未受配置约束的 auto 可在 ACP 与原生 CLI 间择路。"""
     target = agent.strip().lower()
     cfg = cfg_mod.load_config()
-    acp_map = cfg.get("acpCommands") if isinstance(cfg.get("acpCommands"), dict) else {}
-    builtin_acp = None
-    if target in BUILTIN_ACP_SUBCOMMANDS:
+    if unsupported_gemini_acp_session(target, session_id, transport, acp_cmd, cfg):
+        return ProtocolRunResult(False, "acp", "", stop_reason="", error="session_resume_unsupported")
+    resolved_acp = _custom_acp_command(target, acp_cmd, cfg)
+    if not resolved_acp and target in BUILTIN_ACP_SUBCOMMANDS:
         exe = which_agent(BUILTIN_CLI_BINARIES.get(target, target))
         if exe:
-            builtin_acp = [exe, *BUILTIN_ACP_SUBCOMMANDS[target]]
-    resolved_acp = acp_cmd or (acp_map.get(target) if isinstance(acp_map.get(target), list) else None) or builtin_acp
+            resolved_acp = [exe, *BUILTIN_ACP_SUBCOMMANDS[target]]
+
+    # 控制台把 acpx 计作 ACP 能力。自动新任务可选该实现，但不能降级到原生 CLI。
+    if (transport == "acp" and allow_acpx and not resolved_acp and not session_id
+            and target in ACPX_SUPPORTED and which_agent("acpx")):
+        transport = "acpx"
 
     if transport == "acp" or (transport == "auto" and resolved_acp):
         if not resolved_acp:
@@ -465,6 +668,7 @@ def execute_protocol_prompt(
         return run_cli_prompt(
             target,
             prompt=prompt,
+            transport=transport,
             cwd=cwd,
             session_id=session_id,
             timeout=timeout,

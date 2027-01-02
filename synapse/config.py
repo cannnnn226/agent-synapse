@@ -27,7 +27,7 @@ BUILTIN_AGENT_WAKE_MODES = {
     "zcode": "app",
     "claude": "cli",
     "opencode": "acp",
-    "gemini": "cli",
+    "gemini": "notify",
     "cursor": "app",
     "windsurf": "app",
 }
@@ -48,7 +48,9 @@ BUILTIN_AGENT_TERMINALS = {
     "gemini": "Terminal",
 }
 
-CLI_CAPABLE_AGENTS = {"codex", "agy", "claude", "opencode", "gemini", "cursor"}
+# 原会话唤醒需要可靠的会话绑定。Gemini 和 OpenCode 的原生 CLI 只用于新协议任务。
+CLI_CAPABLE_AGENTS = {"codex", "agy", "claude"}
+CLI_CONFIGURABLE_AGENTS = CLI_CAPABLE_AGENTS | {"gemini", "opencode"}
 TUI_CAPABLE_AGENTS = {"codex", "claude", "opencode", "gemini"}
 
 
@@ -56,8 +58,23 @@ def home_root() -> Path:
     return Path(os.environ.get("SYNAPSE_HOME") or Path.home() / ".agent-synapse").expanduser().resolve()
 
 
-def config_path() -> Path:
-    return home_root() / "config.json"
+def home_root_for_user_home(home: Optional[Path] = None) -> Path:
+    if home is None:
+        return home_root()
+    resolved_home = home.expanduser().resolve()
+    env_syn = os.environ.get("SYNAPSE_HOME")
+    if env_syn:
+        resolved_syn = Path(env_syn).expanduser().resolve()
+        try:
+            resolved_syn.relative_to(resolved_home)
+            return resolved_syn
+        except ValueError:
+            pass
+    return resolved_home / ".agent-synapse"
+
+
+def config_path(home: Optional[Path] = None) -> Path:
+    return home_root_for_user_home(home) / "config.json"
 
 
 def normalize_mode(mode: str) -> str:
@@ -83,17 +100,26 @@ def default_config() -> dict[str, Any]:
     }
 
 
-def load_config() -> dict[str, Any]:
-    cfg = default_config()
-    path = config_path()
+def load_config(home: Optional[Path] = None) -> dict[str, Any]:
+    path = config_path(home)
     if not path.is_file():
-        return cfg
+        return default_config()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
-            return cfg
+            return default_config()
     except Exception:
-        return cfg
+        return default_config()
+    return normalize_config(raw)
+
+
+def _valid_acp_command(cmd: Any) -> bool:
+    return isinstance(cmd, list) and bool(cmd) and all(isinstance(x, str) and x.strip() for x in cmd)
+
+
+def normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
+    """将已读取的单份配置转换为统一路由策略所需的格式。"""
+    cfg = default_config()
 
     if isinstance(raw.get("language"), str):
         lang = raw["language"].strip().lower()
@@ -121,7 +147,7 @@ def load_config() -> dict[str, Any]:
                 cfg["agentTerminals"][k.lower()] = v.strip()
     if isinstance(raw.get("acpCommands"), dict):
         for k, v in raw["acpCommands"].items():
-            if isinstance(k, str) and isinstance(v, list) and v and all(isinstance(x, str) and x for x in v):
+            if isinstance(k, str) and k.strip() and _valid_acp_command(v):
                 cfg["acpCommands"][k.lower()] = list(v)
     if isinstance(raw.get("disabledAgents"), list):
         cfg["disabledAgents"] = sorted({str(x).strip().lower() for x in raw["disabledAgents"] if isinstance(x, str) and x.strip()})
@@ -135,8 +161,8 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
-def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    path = config_path()
+def save_config(cfg: dict[str, Any], home: Optional[Path] = None) -> dict[str, Any]:
+    path = config_path(home)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     data = (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
@@ -162,20 +188,25 @@ def set_wake_mode(agent: str, mode: str) -> dict[str, Any]:
             cfg["agentWakeModes"] = dict(BUILTIN_AGENT_WAKE_MODES)
         else:
             for name in list(cfg["agentWakeModes"].keys()):
-                if norm_mode == "cli" and name not in CLI_CAPABLE_AGENTS:
+                if norm_mode == "cli" and name not in CLI_CONFIGURABLE_AGENTS:
                     cfg["agentWakeModes"][name] = "app"
                 elif norm_mode == "tui" and name not in TUI_CAPABLE_AGENTS:
                     cfg["agentWakeModes"][name] = "app"
                 else:
                     cfg["agentWakeModes"][name] = norm_mode
-    else:
-        if target not in BUILTIN_AGENT_WAKE_MODES and norm_mode != "acp":
+    elif target not in BUILTIN_AGENT_WAKE_MODES:
+        if norm_mode != "acp" and not (target in cfg["acpCommands"] and norm_mode in ("auto", "notify")):
             raise ValueError("unsupported_agent")
-        if norm_mode == "cli" and target not in CLI_CAPABLE_AGENTS:
+        if norm_mode == "auto":
+            cfg["agentWakeModes"].pop(target, None)
+        else:
+            cfg["agentWakeModes"][target] = norm_mode
+    else:
+        if norm_mode == "cli" and target not in CLI_CONFIGURABLE_AGENTS:
             raise ValueError("cli_unsupported_for_agent")
         if norm_mode == "tui" and target not in TUI_CAPABLE_AGENTS:
             raise ValueError("tui_unsupported_for_agent")
-        cfg["agentWakeModes"][target] = BUILTIN_AGENT_WAKE_MODES.get(target, "app") if norm_mode == "auto" else norm_mode
+        cfg["agentWakeModes"][target] = BUILTIN_AGENT_WAKE_MODES[target] if norm_mode == "auto" else norm_mode
     return save_config(cfg)
 
 
@@ -230,11 +261,30 @@ def set_language(lang: str) -> dict[str, Any]:
 
 def set_acp_command(agent: str, cmd: list[str]) -> dict[str, Any]:
     target = agent.strip().lower()
-    if not target or not cmd or not all(isinstance(x, str) and x.strip() for x in cmd):
+    if not target or not _valid_acp_command(cmd):
         raise ValueError("invalid_acp_command")
     cfg = load_config()
     cfg.setdefault("acpCommands", {})[target] = list(cmd)
     return save_config(cfg)
+
+
+def set_agent_disabled(agent: str, disabled: bool, home: Optional[Path] = None) -> dict[str, Any]:
+    target = (agent or "").strip().lower()
+    if target == "all":
+        raise ValueError("cannot_disable_all_agents")
+    if target not in BUILTIN_AGENT_WAKE_MODES:
+        raise ValueError("unsupported_agent")
+    cfg = load_config(home=home)
+    cur = {str(x).strip().lower() for x in (cfg.get("disabledAgents") or []) if isinstance(x, str) and x.strip()}
+    if disabled:
+        remaining = set(BUILTIN_AGENT_WAKE_MODES.keys()) - (cur | {target})
+        if not remaining:
+            raise ValueError("cannot_disable_all_agents")
+        cur.add(target)
+    else:
+        cur.discard(target)
+    cfg["disabledAgents"] = sorted(cur)
+    return save_config(cfg, home=home)
 
 
 def reset_config() -> dict[str, Any]:
@@ -272,10 +322,12 @@ def effective_wake_mode(caller_agent: str, requested_mode: str = "auto",
     if chosen == "cli":
         if caller_agent == "codex":
             return "codex_queue"
-        if caller_agent in CLI_CAPABLE_AGENTS:
+        if caller_agent in CLI_CONFIGURABLE_AGENTS:
             return "cli"
-        # 不支持原生 CLI 的 Agent（如 zcode）安全降级为 app
-        return "app"
+        # 显式指定 --mode cli 时保留 cli 以便适配层明确拒绝（绝不静默降级到桌面或新开会话）；仅 auto 继承全局默认时安全回退
+        if norm_req == "cli":
+            return "cli"
+        return "app" if caller_agent in BUILTIN_AGENT_APPS else "notify"
     return chosen
 
 
@@ -293,3 +345,148 @@ def effective_terminal_name(caller_agent: str, explicit_terminal: Optional[str] 
         return explicit_terminal.strip()
     config = cfg if cfg is not None else load_config()
     return config.get("agentTerminals", {}).get(caller_agent) or BUILTIN_AGENT_TERMINALS.get(caller_agent, "Terminal")
+
+
+def is_explicit_config_present() -> bool:
+    """用户是否已显式持久化 config.json（或环境显式要求强制策略）。"""
+    if os.environ.get("SYNAPSE_ENFORCE_ROUTE_POLICY") == "1":
+        return True
+    try:
+        return bool(config_path().read_text(encoding="utf-8").strip())
+    except OSError:
+        return False
+
+
+def user_configured_mode(agent: str, cfg: Optional[dict[str, Any]] = None) -> str:
+    """返回用户在 config.json 中为该 Agent 指定的规范模式（app|tui|cli|acp|notify）。"""
+    ag = (agent or "").strip().lower()
+    config = cfg if cfg is not None else load_config()
+    per_agent = config.get("agentWakeModes", {}).get(ag)
+    if per_agent and per_agent != "auto":
+        return normalize_mode(per_agent)
+    default_mode = config.get("defaultWakeMode", "auto")
+    if default_mode and default_mode != "auto":
+        return normalize_mode(default_mode)
+    # 独立命名的服务没有内置方式。只在未指定单项或全局策略时从有效命令推断 ACP。
+    commands = config.get("acpCommands")
+    if ag not in BUILTIN_AGENT_WAKE_MODES and isinstance(commands, dict) and _valid_acp_command(commands.get(ag)):
+        return "acp"
+    return BUILTIN_AGENT_WAKE_MODES.get(ag, "notify")
+
+
+def evaluate_route_policy(
+    agent: str,
+    *,
+    requested_mode: str = "auto",
+    requested_app: Optional[str] = None,
+    requested_transport: Optional[str] = None,
+    entry_kind: str = "send",
+    cfg: Optional[dict[str, Any]] = None,
+    enforce: Optional[bool] = None,
+) -> dict[str, Any]:
+    """统一全局路由约束门禁：所有 CLI/MCP/App/worker/组/重试/恢复入口在任何副作用前共用此检查。
+
+    - 发起 Agent 传入的参数不能覆盖用户在 config.json 中的显式配置。
+    - 禁用 Agent（disabledAgents）在任何情况下均直接拒绝。
+    - 当 config.json 存在（或 enforce=True）时，严格校验模式、协议传输、绑定 App/终端与协议专属入口；
+      发生冲突一律返回 allowed=False 与明确阻断原因，绝不静默改道、降级或启动进程。
+    """
+    ag = (agent or "").strip().lower()
+    config = cfg if cfg is not None else load_config()
+    enforced = is_explicit_config_present() if enforce is None else bool(enforce)
+    if config.get("_enforcePolicy") is True:
+        enforced = True
+
+    synthetic_caller = ag in ("cli", "mcp")
+    disabled = set(config.get("disabledAgents") or [])
+    configured_mode = "notify" if synthetic_caller else user_configured_mode(ag, config)
+    configured_app = "" if synthetic_caller else (config.get("agentApps", {}).get(ag) or BUILTIN_AGENT_APPS.get(ag, ""))
+    configured_term = "" if synthetic_caller else (config.get("agentTerminals", {}).get(ag) or BUILTIN_AGENT_TERMINALS.get(ag, ""))
+
+    norm_req_mode = normalize_mode(requested_mode or "auto")
+    req_app = (requested_app or "").strip()
+    req_trans = (requested_transport or "").strip().lower()
+
+    def _result(allowed: bool, eff_mode: str, eff_app: str, reason: str = "") -> dict[str, Any]:
+        return {
+            "allowed": allowed,
+            "enforced": enforced,
+            "entryKind": entry_kind,
+            "agent": ag,
+            "configuredMode": configured_mode,
+            "requestedMode": norm_req_mode,
+            "requestedTransport": req_trans,
+            "effectiveMode": eff_mode,
+            "configuredApp": configured_term if eff_mode == "tui" else configured_app,
+            "requestedApp": req_app,
+            "effectiveApp": eff_app,
+            "blockedReason": reason,
+        }
+
+    if ag in disabled:
+        return _result(False, configured_mode, "", "route_policy_blocked:agent_disabled")
+
+    if synthetic_caller:
+        eff_m = effective_wake_mode(ag, norm_req_mode, req_app or None, cfg=config)
+        return _result(True, eff_m, req_app)
+
+    # 协议专属入口（synapse run / synapse_run / run_protocol_worker）校验目标 Agent 配置
+    if entry_kind == "protocol_run":
+        if enforced:
+            if configured_mode not in ("cli", "acp"):
+                return _result(
+                    False,
+                    configured_mode,
+                    configured_app,
+                    f"route_policy_blocked:protocol_run_disallowed_for_mode:{configured_mode}",
+                )
+            if req_trans and req_trans != "auto":
+                norm_t = "acp" if req_trans in ("acp", "acpx") else req_trans
+                if norm_t != configured_mode:
+                    return _result(
+                        False,
+                        configured_mode,
+                        "",
+                        f"route_policy_blocked:transport_conflict:configured={configured_mode},requested={req_trans}",
+                    )
+        eff_t = configured_mode if (enforced and (not req_trans or req_trans == "auto")) else (req_trans or configured_mode)
+        return _result(True, eff_t, "")
+
+    # 常规派单 / 回传 / 唤醒 / 重试 / 恢复入口
+    if enforced:
+        if norm_req_mode != "auto" and norm_req_mode != configured_mode:
+            return _result(
+                False,
+                configured_mode,
+                configured_term if configured_mode == "tui" else configured_app,
+                f"route_policy_blocked:mode_conflict:configured={configured_mode},requested={norm_req_mode}",
+            )
+        eff_mode = effective_wake_mode(ag, configured_mode, None, cfg=config)
+        if eff_mode == "app":
+            if req_app and configured_app and req_app.lower() != configured_app.lower():
+                return _result(
+                    False,
+                    eff_mode,
+                    configured_app,
+                    f"route_policy_blocked:app_conflict:configured={configured_app},requested={req_app}",
+                )
+            return _result(True, eff_mode, configured_app or req_app)
+        if eff_mode == "tui":
+            if req_app and configured_term and req_app.lower() != configured_term.lower():
+                return _result(
+                    False,
+                    eff_mode,
+                    configured_term,
+                    f"route_policy_blocked:terminal_conflict:configured={configured_term},requested={req_app}",
+                )
+            return _result(True, eff_mode, configured_term or req_app)
+        return _result(True, eff_mode, "")
+
+    # 未落盘 config.json 时保留测试灵活性，但仍不允许 auto 静默改道
+    eff_mode = effective_wake_mode(ag, norm_req_mode, req_app or None, cfg=config)
+    eff_app = (
+        effective_terminal_name(ag, req_app or None, cfg=config)
+        if eff_mode == "tui"
+        else effective_app_name(ag, req_app or None, cfg=config)
+    )
+    return _result(True, eff_mode, eff_app)
