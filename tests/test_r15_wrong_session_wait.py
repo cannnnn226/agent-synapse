@@ -781,14 +781,18 @@ class TestR15WrongSessionWaitAndRecovery(unittest.TestCase):
             ag = f"agy:{self.host.agy_target}"
             prep = client.call_tool("synapse_prepare", {"from": cx, "to": ag, "prompt": "timeout task", "returnVia": "inline"})
             tid = prep["data"]["task"]
+            # 这里专测进入队列后的超时，给真实子进程留足启动时间。临界时序由下面的可控时钟覆盖。
             sent = client.call_tool("synapse_send", {
                 "from": cx, "to": ag, "text": prep["data"]["marker"] + "timeout task",
-                "mode": "app", "window": "AgentSynapse", "noFlash": True, "waitTimeoutSeconds": 0.35,
+                "mode": "app", "window": "AgentSynapse", "noFlash": True, "waitTimeoutSeconds": 2.0,
             })
-            self.assertEqual(sent["data"]["deliveryState"], "waiting_target")
+            self.assertFalse(sent["isError"])
+            self.assertEqual(sent["data"]["deliveryState"], "waiting_target", sent["data"].get("receiptDetail"))
+            original_deadline = sent["data"]["waitDeadlineAt"]
+            self.assertAlmostEqual(original_deadline - sent["data"]["waitStartedAt"], 2.0, places=2)
 
             # 等待超时终态落盘
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + 6.0
             st_to = None
             while time.monotonic() < deadline:
                 cur = client.call_tool("synapse_status", {"task": tid})["data"]
@@ -799,6 +803,11 @@ class TestR15WrongSessionWaitAndRecovery(unittest.TestCase):
             self.assertIsNotNone(st_to)
             assert st_to is not None
             self.assertEqual(st_to["deliveryState"], "deferred")
+            self.assertEqual(st_to["waitDeadlineAt"], original_deadline)
+            probes = [e["argv"] for e in self.host.read_events() if e["op"] == "bg-send"]
+            self.assertTrue(probes)
+            for args in probes:
+                self.assertEqual(float(args[args.index("--deadline-epoch") + 1]), original_deadline)
             self.assertFalse(st_to["receiptVerified"])
             self.assertFalse(st_to["submitObserved"])
             self.assertFalse(st_to["autoResendAllowed"])
@@ -816,6 +825,54 @@ class TestR15WrongSessionWaitAndRecovery(unittest.TestCase):
             self.assertEqual(res["data"]["error"], "dispatch_wait_timeout")
         finally:
             client.close()
+
+    def test_first_preflight_never_renews_the_original_deadline(self) -> None:
+        """预检回执在截止前 25 毫秒、恰好到期或逾期才到。派单和单向消息都不得延长原期限。"""
+        cx = f"codex:{self.host.codex_caller}"
+        ag = f"agy:{self.host.agy_target}"
+        for prepared in (True, False):
+            for offset in (-0.025, 0.0, 0.08):
+                with self.subTest(prepared=prepared, offset=offset):
+                    text = f"deadline {prepared} {offset}"
+                    if prepared:
+                        text = bus.prepare(cx, ag, text, return_via="inline")["marker"] + text
+                    clock = mock.Mock(wraps=time)
+                    started = round(time.time(), 3)
+                    deadline = round(started + 10, 3)
+                    clock.time.return_value = started
+
+                    def mismatch(cmd, **kwargs):
+                        self.assertIn("bg-send", cmd)
+                        self.assertEqual(float(cmd[cmd.index("--deadline-epoch") + 1]), deadline)
+                        clock.time.return_value = deadline + offset
+                        return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps({
+                            "ok": False, "action": "bg-send", "detail": "preflight_session_not_matched",
+                        }), stderr="")
+
+                    with mock.patch.object(bus, "time", clock), \
+                         mock.patch.object(bus, "_launch_deliver_wait", return_value="in_process_only") as launch, \
+                         mock.patch.object(adapters, "_run", side_effect=mismatch) as gui:
+                        sent = bus.send_message(ag, text, caller_spec=cx, mode="app", window_title="AgentSynapse",
+                                                no_flash=True, wait_timeout=10)
+                        key = sent["task"]
+                        self.assertEqual((sent["waitStartedAt"], sent["waitDeadlineAt"]), (started, deadline))
+                        if offset < 0:
+                            launch.assert_called_once_with(key)
+                            self.assertEqual(sent["deliveryState"], "waiting_target")
+                            clock.time.return_value = deadline
+                            self.assertEqual(bus.poll_delivery_wait_once(key)["reason"], "wait_timeout")
+                        else:
+                            launch.assert_not_called()
+                            self.assertEqual(sent["recoveryState"], "wait_timeout")
+                        state = bus.status_of(key)
+                        self.assertEqual(state["deliveryState"], "deferred")
+                        self.assertEqual(state["recoveryState"], "wait_timeout")
+                        self.assertEqual(state["waitDeadlineAt"], deadline)
+                        self.assertFalse(state["autoResendAllowed"])
+                        self.assertFalse(state["receiptVerified"])
+                        self.assertFalse(state["submitObserved"])
+                        self.assertFalse((self.host.syn_home / "dispatches" / key / "pending_delivery.json").exists())
+                        self.assertEqual(gui.call_count, 1)
 
     def test_07_restart_recovery_resumes_wait_without_double_send_and_expires_stale(self) -> None:
         """重启恢复：并发 recover_tasks 仅恢复唯一等待进程、绝不双投；离线已超时记录直接收口 wait_timeout。"""

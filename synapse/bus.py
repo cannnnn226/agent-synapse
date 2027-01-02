@@ -4037,6 +4037,7 @@ def _enter_waiting_target_response(
     }
     if not is_prepared:
         out["sendId"] = record_id
+    out["taskId"] = record_id
     if receipt.get("fallbackNotificationId"):
         out["fallbackNotificationId"] = receipt["fallbackNotificationId"]
     if resolved_conv_id:
@@ -4046,6 +4047,283 @@ def _enter_waiting_target_response(
     if resolved_reply_to:
         out["replyToMessageId"] = resolved_reply_to
     return out
+
+
+def _idempotency_root() -> Path:
+    return home_root() / "idempotency"
+
+
+def _idempotency_slot_key(caller_agent: str, caller_session: str, idempotency_key: str) -> str:
+    return protocol.digest(f"v1\0{caller_agent}\0{caller_session}\0{idempotency_key}")
+
+
+@contextmanager
+def _idempotency_lock(slot_key: str) -> Iterator[None]:
+    root = _idempotency_root()
+    home_root().mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _private_dir(root)
+    lock_path = root / f"{slot_key}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _load_idempotency_slot_unlocked(slot_key: str) -> Optional[dict[str, Any]]:
+    path = _idempotency_root() / f"{slot_key}.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _save_idempotency_slot_unlocked(slot_key: str, data: dict[str, Any]) -> None:
+    root = _idempotency_root()
+    home_root().mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _private_dir(root)
+    atomic_write(root / f"{slot_key}.json", (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+def _live_send_state_overlay(record_id: str, fallback: dict[str, Any]) -> dict[str, Any]:
+    """只读合并 dispatches/<record_id> 的最新落盘状态，绝不触发补发。"""
+    merged = dict(fallback)
+    if not record_id:
+        return merged
+    is_send = _is_send_record_id(record_id)
+    rdir = dispatches_root() / record_id
+    if not rdir.is_dir():
+        return merged
+    if is_send:
+        rdir = _wait_record_folder(record_id)
+    tpath = rdir / "task.json"
+    if tpath.is_file():
+        try:
+            raw = json.loads(tpath.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("task") == record_id:
+                for k in (
+                    "status", "deliveryState", "recoveryState", "receiptVerified", "receiptDetail",
+                    "receiptAnchor", "receiptMatchMode", "submitObserved", "autoResendAllowed",
+                    "wakeChannel", "detail", "issue", "wakeIssue", "executionIssue", "coldStart",
+                    "waitReason", "waitStartedAt", "waitDeadlineAt", "waitTimeoutSeconds",
+                    "waitAttempts", "lastWaitCheckAt", "cancelDisposition", "receiptBaseline",
+                    "inFlightAttempt", "routePolicy",
+                ):
+                    if k in raw and raw[k] is not None:
+                        merged[k] = raw[k]
+                rf = adapters.readback_failure_fields(raw)
+                if rf:
+                    merged.update(rf)
+        except Exception:
+            pass
+    rpath = rdir / "receipt.json"
+    if is_send and rpath.is_file():
+        try:
+            rraw = json.loads(rpath.read_text(encoding="utf-8"))
+            if isinstance(rraw, dict) and rraw.get("receiptId") == record_id:
+                merged["receiptId"] = record_id
+                if rraw.get("receiptBaseline") and not merged.get("receiptBaseline"):
+                    merged["receiptBaseline"] = rraw["receiptBaseline"]
+                if "submitObserved" in rraw and merged.get("submitObserved") is None:
+                    merged["submitObserved"] = bool(rraw["submitObserved"])
+                rf_r = adapters.readback_failure_fields(rraw)
+                if rf_r and "readbackFailure" not in merged:
+                    merged.update(rf_r)
+        except Exception:
+            pass
+    return merged
+
+
+def _build_dedup_send_response(
+    *,
+    target_agent: str,
+    target_session: str,
+    actual_caller_agent: str,
+    actual_caller_session: str,
+    state: dict[str, Any],
+    record_id: Optional[str],
+    send_id: Optional[str] = None,
+    resolved_conv_id: Optional[str] = None,
+    message_id: Optional[str] = None,
+    reply_to_message_id: Optional[str] = None,
+) -> dict[str, Any]:
+    eff_tid = str(record_id or state.get("taskId") or state.get("task") or "") or None
+    eff_send = str(send_id or state.get("sendId") or (eff_tid if eff_tid and _is_send_record_id(eff_tid) else "")) or None
+    live_status = state.get("status")
+    live_dstate = state.get("deliveryState")
+    live_rstate = state.get("recoveryState")
+    is_waiting = live_status == "waiting_target" or live_dstate == "waiting_target"
+    is_cancelled = live_status == "cancelled" or live_dstate == "cancelled"
+    is_inflight = (
+        isinstance(state.get("inFlightAttempt"), dict)
+        or live_status == "sending"
+        or live_dstate == "sending"
+    )
+    out: dict[str, Any] = {
+        "to": f"{target_agent}:{target_session}",
+        "from": f"{actual_caller_agent}:{actual_caller_session}",
+        "deduplicated": True,
+        "status": live_status,
+        "deliveryState": live_dstate,
+        "receiptVerified": bool(state.get("receiptVerified", False)),
+        "receiptDetail": state.get("receiptDetail", ""),
+        "receiptAnchor": state.get("receiptAnchor"),
+        "submitObserved": bool(state.get("submitObserved", False)),
+        "wakeChannel": state.get("wakeChannel", ""),
+        "routePolicy": state.get("routePolicy"),
+        "autoResendAllowed": False,
+        **adapters.readback_failure_fields(state),
+    }
+    if eff_tid:
+        out["taskId"] = eff_tid
+    if eff_send:
+        out["sendId"] = eff_send
+    eff_rid = str(state.get("receiptId") or "")
+    if not eff_rid and eff_send and (dispatches_root() / eff_send / "receipt.json").is_file():
+        eff_rid = eff_send
+    if eff_rid:
+        out["receiptId"] = eff_rid
+    if eff_tid and (
+        not _is_send_record_id(eff_tid)
+        or is_waiting
+        or is_cancelled
+        or live_rstate in {"wait_timeout", "cancelled", "unconfirmed_readonly", "unsubmitted_residue_readonly"}
+    ):
+        out["task"] = eff_tid
+    if resolved_conv_id:
+        out["conversationId"] = resolved_conv_id
+    if message_id:
+        out["messageId"] = message_id
+    if resolved_conv_id or reply_to_message_id is not None:
+        out["replyToMessageId"] = reply_to_message_id
+    if is_waiting:
+        out["waiting"] = True
+        for k in (
+            "recoveryState", "waitReason", "waitStartedAt", "waitDeadlineAt",
+            "waitTimeoutSeconds", "waitAttempts", "lastWaitCheckAt", "cancelDisposition",
+        ):
+            if k in state and state[k] is not None:
+                out[k] = state[k]
+    elif is_cancelled:
+        out["waiting"] = False
+        out["recoveryState"] = live_rstate or "cancelled"
+        if not out["receiptDetail"]:
+            out["receiptDetail"] = "task_cancelled"
+    elif live_rstate:
+        out["recoveryState"] = live_rstate
+        if live_rstate == "wait_timeout":
+            out["waiting"] = False
+    if is_inflight:
+        out["inFlight"] = True
+    return out
+
+
+def _clear_prewrite_send_record_for_retry(send_id: str) -> None:
+    """仅对确凿零写入、允许重试的旧 send-* 记录清理写前状态，以便复用同一 sendId 重试。"""
+    if not _is_send_record_id(send_id):
+        return
+    raw_dir = dispatches_root() / send_id
+    if not raw_dir.is_dir():
+        return
+    sdir = _wait_record_folder(send_id)
+    tpath = sdir / "task.json"
+    if not tpath.is_file() or (sdir / "receipt.json").is_file():
+        return
+    try:
+        with locked(sdir):
+            raw = json.loads(tpath.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("task") != send_id:
+                return
+            if (
+                raw.get("submitObserved") is True
+                or raw.get("receiptVerified") is True
+                or raw.get("receiptBaseline")
+                or isinstance(raw.get("inFlightAttempt"), dict)
+                or raw.get("archivedAt") is not None
+                or raw.get("status") == "cancelled"
+                or raw.get("cancelRequestedAt") is not None
+            ):
+                return
+            for k in (
+                "waitDeadlineAt", "waitStartedAt", "waitTimeoutSeconds", "waitEndedAt",
+                "waitEndedReason", "recoveryState", "detail", "receiptDetail",
+                "sendAttemptedAt", "fallbackNotificationId",
+            ):
+                raw.pop(k, None)
+            raw["status"] = "sending"
+            raw["deliveryState"] = "sending"
+            raw["deliveryPhase"] = "retry_pending"
+            raw["updatedAt"] = int(time.time())
+            atomic_write(tpath, (json.dumps(raw, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    except Exception:
+        return
+
+
+def _sync_idempotency_slot(
+    slot_key: Optional[str],
+    slot_base: Optional[dict[str, Any]],
+    response: dict[str, Any],
+) -> None:
+    if not slot_key or not isinstance(slot_base, dict):
+        return
+    try:
+        with _idempotency_lock(slot_key):
+            cur = _load_idempotency_slot_unlocked(slot_key)
+            updated = dict(cur) if isinstance(cur, dict) else dict(slot_base)
+            for k in (
+                "status", "deliveryState", "recoveryState", "receiptVerified", "receiptDetail",
+                "receiptAnchor", "receiptMatchMode", "submitObserved", "autoResendAllowed",
+                "wakeChannel", "routePolicy", "detail", "issue", "wakeIssue", "executionIssue",
+                "coldStart", "receiptId", "sendId", "taskId", "conversationId", "messageId",
+                "waitReason", "waitStartedAt", "waitDeadlineAt", "waitTimeoutSeconds",
+                "waitAttempts", "lastWaitCheckAt", "cancelDisposition",
+            ):
+                if k in response and response[k] is not None:
+                    updated[k] = response[k]
+            if response.get("receiptBaseline"):
+                updated["receiptBaseline"] = response["receiptBaseline"]
+            elif response.get("deliveryState") in {"deferred", "cancelled"} and response.get("submitObserved") is not True:
+                updated.pop("receiptBaseline", None)
+            rf = adapters.readback_failure_fields(response)
+            if rf:
+                updated.update(rf)
+            elif response.get("deliveryState") in {"deferred", "delivered_verified", "waiting_target", "cancelled"} and not response.get("readbackFailure"):
+                updated.pop("readbackFailure", None)
+            updated["updatedAt"] = int(time.time())
+            _save_idempotency_slot_unlocked(slot_key, updated)
+    except Exception:
+        return
+
+
+def _build_prepared_dispatch_delivery(
+    receipt: dict[str, Any],
+    send_id: str,
+    clean_text: str,
+) -> dict[str, Any]:
+    ch = str(receipt.get("wakeChannel") or "")
+    return {
+        "via": ch,
+        "receiptId": str(receipt.get("receiptId") or send_id),
+        "submitObserved": True,
+        "receiptVerified": receipt.get("receiptVerified") is True,
+        "receiptAnchor": receipt.get("receiptAnchor"),
+        "receiptMatchMode": receipt.get("receiptMatchMode"),
+        "deliveryState": receipt.get("deliveryState"),
+        "expectedSha256": receipt.get("expectedSha256") or protocol.digest(clean_text),
+        "composerChannel": ch.startswith("app"),
+        "at": int(time.time()),
+        **_dispatch_evidence(ch, receipt),
+        **_extract_switch_audit(receipt),
+    }
 
 
 def send_message(
@@ -4158,172 +4436,350 @@ def send_message(
             raise ValueError("notify_only")
         send_id = adapters.OpenCodeTargetAdapter.request_id(load_task(matched_prepared_tid))
 
-    # 3. 若归属对话，先原子建对话并在对话文件锁下完成占位或幂等去重（防止并发双发、waiting_target 重入与重试遗留旧 taskId）
-    if resolved_conv_id is None and (new_conversation or (topic and topic.strip())):
-        created_conv = conv_mod.create_conversation(
-            from_agent=actual_caller_agent,
-            from_session=actual_caller_session,
-            to_agent=target_agent,
-            to_session=target_session,
-            topic=topic or title,
-        )
-        resolved_conv_id = created_conv["conversationId"]
-
+    # 3. 统一处理幂等键与对话占位（覆盖普通 send、newConversation=true 与已有对话，严格发起方隔离且防止并发双发或重复建会话）
+    body_sha = protocol.digest(clean_text)
+    requested_explicit_conv = resolved_conv_id
+    requested_new_conv = bool(resolved_conv_id is None and (new_conversation or (topic and topic.strip())))
+    requested_scope = "conversation" if (requested_explicit_conv or requested_new_conv) else "plain"
+    requested_topic = (topic or "").strip() or None
     msg_entry: Optional[dict[str, Any]] = None
-    if resolved_conv_id:
-        if idempotency_key:
-            try:
-                existing_conv = conv_mod.get_conversation(
+    idem_slot_key: Optional[str] = None
+    idem_slot_base: Optional[dict[str, Any]] = None
+
+    def _finish_send_response(payload: dict[str, Any]) -> dict[str, Any]:
+        _sync_idempotency_slot(idem_slot_key, idem_slot_base, payload)
+        return payload
+
+    def _check_conv_pre_dedup(conv_id_val: str) -> Optional[dict[str, Any]]:
+        if not idempotency_key:
+            return None
+        try:
+            existing_conv = conv_mod.get_conversation(
+                conv_id_val,
+                viewer_agent=actual_caller_agent,
+                viewer_session=actual_caller_session,
+            )
+            for m in existing_conv.get("messages") or []:
+                if isinstance(m, dict) and m.get("idempotencyKey") == idempotency_key:
+                    if (
+                        m.get("fromAgent") != actual_caller_agent
+                        or m.get("fromSession") != actual_caller_session
+                        or m.get("toAgent") != target_agent
+                        or m.get("toSession") != target_session
+                        or (m.get("replyToMessageId") or None) != (resolved_reply_to or None)
+                        or m.get("bodySha256") != body_sha
+                    ):
+                        raise ValueError("idempotency_key_conflict")
+                    existing_tid = str(m.get("taskId") or "")
+                    live_m = _live_send_state_overlay(existing_tid, m) if existing_tid else dict(m)
+                    if live_m.get("deliveryState") == "cancelled" or live_m.get("status") == "cancelled":
+                        return _build_dedup_send_response(
+                            target_agent=target_agent,
+                            target_session=target_session,
+                            actual_caller_agent=actual_caller_agent,
+                            actual_caller_session=actual_caller_session,
+                            state=live_m,
+                            record_id=existing_tid or None,
+                            resolved_conv_id=conv_id_val,
+                            message_id=m["messageId"],
+                            reply_to_message_id=m.get("replyToMessageId"),
+                        )
+                    if live_m.get("deliveryState") == "waiting_target" or live_m.get("status") == "waiting_target":
+                        return _build_dedup_send_response(
+                            target_agent=target_agent,
+                            target_session=target_session,
+                            actual_caller_agent=actual_caller_agent,
+                            actual_caller_session=actual_caller_session,
+                            state=live_m,
+                            record_id=existing_tid or None,
+                            resolved_conv_id=conv_id_val,
+                            message_id=m["messageId"],
+                            reply_to_message_id=m.get("replyToMessageId"),
+                        )
+                    if live_m.get("deliveryState") == "deferred" and live_m.get("autoResendAllowed") is False:
+                        w_rstate = str(live_m.get("recoveryState") or "")
+                        if w_rstate in {"wait_timeout", "cancelled", "unconfirmed_readonly"}:
+                            return _build_dedup_send_response(
+                                target_agent=target_agent,
+                                target_session=target_session,
+                                actual_caller_agent=actual_caller_agent,
+                                actual_caller_session=actual_caller_session,
+                                state=live_m,
+                                record_id=existing_tid or None,
+                                resolved_conv_id=conv_id_val,
+                                message_id=m["messageId"],
+                                reply_to_message_id=m.get("replyToMessageId"),
+                            )
+        except (ValueError, PermissionError):
+            raise
+        except Exception:
+            pass
+        return None
+
+    def _validate_slot_match(slot: dict[str, Any]) -> None:
+        if (
+            slot.get("callerAgent") != actual_caller_agent
+            or slot.get("callerSession") != actual_caller_session
+            or slot.get("targetAgent") != target_agent
+            or slot.get("targetSession") != target_session
+            or slot.get("bodySha256") != body_sha
+            or (slot.get("replyToMessageId") or None) != (resolved_reply_to or None)
+            or (slot.get("preparedTaskId") or None) != (matched_prepared_tid or None)
+        ):
+            raise ValueError("idempotency_key_conflict")
+        slot_scope = str(slot.get("scope") or "plain")
+        if slot_scope != requested_scope:
+            raise ValueError("idempotency_key_conflict")
+        if slot_scope == "conversation":
+            slot_cid = str(slot.get("conversationId") or "")
+            if not slot_cid:
+                raise ValueError("idempotency_key_conflict")
+            if requested_explicit_conv is not None:
+                if requested_explicit_conv != slot_cid:
+                    raise ValueError("idempotency_key_conflict")
+            elif (slot.get("requestedTopic") or None) != requested_topic:
+                raise ValueError("idempotency_key_conflict")
+
+    if idempotency_key:
+        idem_slot_key = _idempotency_slot_key(actual_caller_agent, actual_caller_session, idempotency_key)
+        with _idempotency_lock(idem_slot_key):
+            existing_slot = _load_idempotency_slot_unlocked(idem_slot_key)
+            if existing_slot is not None:
+                _validate_slot_match(existing_slot)
+                if existing_slot.get("scope") == "conversation":
+                    resolved_conv_id = str(existing_slot["conversationId"])
+                    conv_mod.ensure_participant_access(
+                        resolved_conv_id,
+                        from_agent=actual_caller_agent,
+                        from_session=actual_caller_session,
+                        to_agent=target_agent,
+                        to_session=target_session,
+                    )
+                    if not bound_dispatch and matched_prepared_tid is None:
+                        prev_sid = str(existing_slot.get("sendId") or "")
+                        if _is_send_record_id(prev_sid):
+                            send_id = prev_sid
+                else:
+                    # 普通无会话字段 send 的幂等复用：合并最新落盘状态，严格仅对确凿写前可重试退避/路由拒发放行重试
+                    prev_sid = str(existing_slot.get("sendId") or "")
+                    prev_tid = str(existing_slot.get("taskId") or prev_sid)
+                    live_plain = _live_send_state_overlay(prev_tid or prev_sid, existing_slot)
+                    if live_plain.get("deliveryState") in {"cancelled", "waiting_target"} or live_plain.get("status") in {"cancelled", "waiting_target"}:
+                        return _build_dedup_send_response(
+                            target_agent=target_agent,
+                            target_session=target_session,
+                            actual_caller_agent=actual_caller_agent,
+                            actual_caller_session=actual_caller_session,
+                            state=live_plain,
+                            record_id=prev_tid or prev_sid or None,
+                            send_id=prev_sid or None,
+                        )
+                    if live_plain.get("recoveryState") in {"wait_timeout", "cancelled", "unconfirmed_readonly", "unsubmitted_residue_readonly"}:
+                        return _build_dedup_send_response(
+                            target_agent=target_agent,
+                            target_session=target_session,
+                            actual_caller_agent=actual_caller_agent,
+                            actual_caller_session=actual_caller_session,
+                            state=live_plain,
+                            record_id=prev_tid or prev_sid or None,
+                            send_id=prev_sid or None,
+                        )
+                    plain_retryable = (
+                        live_plain.get("deliveryState") == "deferred"
+                        and live_plain.get("autoResendAllowed") is True
+                        and _legacy_task_allows_resend(live_plain)
+                    ) or (
+                        live_plain.get("deliveryState") == "rejected"
+                        and live_plain.get("status") == "route_blocked"
+                    )
+                    if (
+                        not plain_retryable
+                        or live_plain.get("readbackFailure") is not None
+                        or live_plain.get("submitObserved") is True
+                        or live_plain.get("receiptVerified") is True
+                        or live_plain.get("receiptId")
+                        or live_plain.get("receiptAnchor") is not None
+                        or live_plain.get("receiptBaseline")
+                        or isinstance(live_plain.get("inFlightAttempt"), dict)
+                        or live_plain.get("status") == "sending"
+                        or live_plain.get("deliveryState") == "sending"
+                    ):
+                        return _build_dedup_send_response(
+                            target_agent=target_agent,
+                            target_session=target_session,
+                            actual_caller_agent=actual_caller_agent,
+                            actual_caller_session=actual_caller_session,
+                            state=live_plain,
+                            record_id=prev_tid or prev_sid or None,
+                            send_id=prev_sid or None,
+                        )
+                    if not bound_dispatch and _is_send_record_id(prev_sid):
+                        send_id = prev_sid
+                        _clear_prewrite_send_record_for_retry(send_id)
+                    now_slot = int(time.time())
+                    idem_slot_base = dict(existing_slot)
+                    idem_slot_base.update({
+                        "sendId": send_id,
+                        "taskId": matched_prepared_tid or send_id,
+                        "status": "sending",
+                        "deliveryState": "sending",
+                        "autoResendAllowed": False,
+                        "routePolicy": target_policy,
+                        "updatedAt": now_slot,
+                    })
+                    for stale_k in ("recoveryState", "detail", "issue", "wakeIssue", "receiptDetail", "readbackFailure"):
+                        idem_slot_base.pop(stale_k, None)
+                    _save_idempotency_slot_unlocked(idem_slot_key, idem_slot_base)
+            elif requested_scope == "plain":
+                now_slot = int(time.time())
+                idem_slot_base = {
+                    "version": 1,
+                    "idempotencyKey": idempotency_key,
+                    "scope": "plain",
+                    "callerAgent": actual_caller_agent,
+                    "callerSession": actual_caller_session,
+                    "targetAgent": target_agent,
+                    "targetSession": target_session,
+                    "bodySha256": body_sha,
+                    "replyToMessageId": None,
+                    "preparedTaskId": matched_prepared_tid,
+                    "conversationId": None,
+                    "messageId": None,
+                    "sendId": send_id,
+                    "taskId": matched_prepared_tid or send_id,
+                    "status": "sending",
+                    "deliveryState": "sending",
+                    "receiptVerified": False,
+                    "receiptDetail": "",
+                    "receiptAnchor": None,
+                    "submitObserved": False,
+                    "autoResendAllowed": False,
+                    "wakeChannel": "",
+                    "routePolicy": target_policy,
+                    "createdAt": now_slot,
+                    "updatedAt": now_slot,
+                }
+                _save_idempotency_slot_unlocked(idem_slot_key, idem_slot_base)
+
+            if requested_scope == "conversation":
+                if resolved_conv_id is None and requested_new_conv:
+                    created_conv = conv_mod.create_conversation(
+                        from_agent=actual_caller_agent,
+                        from_session=actual_caller_session,
+                        to_agent=target_agent,
+                        to_session=target_session,
+                        topic=topic or title,
+                    )
+                    resolved_conv_id = created_conv["conversationId"]
+                assert resolved_conv_id is not None
+                pre_dedup = _check_conv_pre_dedup(resolved_conv_id)
+                if pre_dedup is not None:
+                    return pre_dedup
+                # 复用已有对话内写前退避记录的原 sendId（确保同键重试请求标识稳定一致）
+                if not bound_dispatch and matched_prepared_tid is None:
+                    try:
+                        c_snap = conv_mod.get_conversation(
+                            resolved_conv_id,
+                            viewer_agent=actual_caller_agent,
+                            viewer_session=actual_caller_session,
+                        )
+                        for m_prev in c_snap.get("messages") or []:
+                            if isinstance(m_prev, dict) and m_prev.get("idempotencyKey") == idempotency_key:
+                                prev_mtid = str(m_prev.get("taskId") or "")
+                                if _is_send_record_id(prev_mtid):
+                                    send_id = prev_mtid
+                                break
+                    except Exception:
+                        pass
+                msg_kind = "notify" if resolved_mode == "notify" else "message"
+                msg_entry, deduplicated = conv_mod.reserve_or_dedup_message(
                     resolved_conv_id,
-                    viewer_agent=actual_caller_agent,
-                    viewer_session=actual_caller_session,
+                    from_agent=actual_caller_agent,
+                    from_session=actual_caller_session,
+                    to_agent=target_agent,
+                    to_session=target_session,
+                    body_text=clean_text,
+                    kind=msg_kind,
+                    reply_to_message_id=resolved_reply_to,
+                    task_id=matched_prepared_tid or send_id,
+                    explicit_title=title,
+                    route_policy=target_policy,
+                    idempotency_key=idempotency_key,
+                    can_retry_deferred=_legacy_task_allows_resend,
                 )
-                body_sha = protocol.digest(clean_text)
-                for m in existing_conv.get("messages") or []:
-                    if isinstance(m, dict) and m.get("idempotencyKey") == idempotency_key:
-                        if (
-                            m.get("fromAgent") != actual_caller_agent
-                            or m.get("fromSession") != actual_caller_session
-                            or m.get("toAgent") != target_agent
-                            or m.get("toSession") != target_session
-                            or (m.get("replyToMessageId") or None) != (resolved_reply_to or None)
-                            or m.get("bodySha256") != body_sha
-                        ):
-                            raise ValueError("idempotency_key_conflict")
-                        if m.get("deliveryState") == "cancelled" or m.get("status") == "cancelled":
-                            existing_tid = str(m.get("taskId") or "")
-                            return {
-                                "to": f"{target_agent}:{target_session}",
-                                "from": f"{actual_caller_agent}:{actual_caller_session}",
-                                "conversationId": resolved_conv_id,
-                                "messageId": m["messageId"],
-                                "replyToMessageId": m.get("replyToMessageId"),
-                                "task": existing_tid or None,
-                                "taskId": existing_tid or None,
-                                "deduplicated": True,
-                                "waiting": False,
-                                "status": "cancelled",
-                                "deliveryState": "cancelled",
-                                "recoveryState": "cancelled",
-                                "receiptVerified": False,
-                                "receiptDetail": m.get("receiptDetail") or "task_cancelled",
-                                "receiptAnchor": None,
-                                "autoResendAllowed": False,
-                                "wakeChannel": m.get("wakeChannel", ""),
-                                "routePolicy": m.get("routePolicy"),
-                            }
-                        if m.get("deliveryState") == "waiting_target":
-                            existing_tid = str(m.get("taskId") or "")
-                            wait_extra: dict[str, Any] = {}
-                            live_status = "waiting_target"
-                            live_dstate = "waiting_target"
-                            live_verified = False
-                            live_anchor = None
-                            if existing_tid:
-                                try:
-                                    wrec = _load_wait_record(existing_tid)
-                                    live_status = str(wrec.get("status") or "waiting_target")
-                                    live_dstate = str(wrec.get("deliveryState") or "waiting_target")
-                                    live_verified = bool(wrec.get("receiptVerified", False))
-                                    live_anchor = wrec.get("receiptAnchor")
-                                    wait_extra.update(adapters.readback_failure_fields(wrec))
-                                    for k in (
-                                        "recoveryState", "waitReason", "waitStartedAt", "waitDeadlineAt",
-                                        "waitTimeoutSeconds", "waitAttempts", "lastWaitCheckAt",
-                                        "cancelDisposition", "autoResendAllowed",
-                                    ):
-                                        if k in wrec:
-                                            wait_extra[k] = wrec[k]
-                                except Exception:
-                                    pass
-                            return {
-                                "to": f"{target_agent}:{target_session}",
-                                "from": f"{actual_caller_agent}:{actual_caller_session}",
-                                "conversationId": resolved_conv_id,
-                                "messageId": m["messageId"],
-                                "replyToMessageId": m.get("replyToMessageId"),
-                                "task": existing_tid or None,
-                                "taskId": existing_tid or None,
-                                "deduplicated": True,
-                                "waiting": (live_status == "waiting_target" or live_dstate == "waiting_target"),
-                                "status": live_status,
-                                "deliveryState": live_dstate,
-                                "receiptVerified": live_verified,
-                                "receiptDetail": m.get("receiptDetail", ""),
-                                "receiptAnchor": live_anchor,
-                                "wakeChannel": m.get("wakeChannel", ""),
-                                "routePolicy": m.get("routePolicy"),
-                                **wait_extra,
-                            }
-                        if m.get("deliveryState") == "deferred" and m.get("autoResendAllowed") is False:
-                            existing_tid = str(m.get("taskId") or "")
-                            w_rstate = ""
-                            if existing_tid:
-                                try:
-                                    wrec = _load_wait_record(existing_tid)
-                                    w_rstate = str(wrec.get("recoveryState") or "")
-                                except Exception:
-                                    w_rstate = ""
-                            if w_rstate in {"wait_timeout", "cancelled", "unconfirmed_readonly"}:
-                                return {
-                                    "to": f"{target_agent}:{target_session}",
-                                    "from": f"{actual_caller_agent}:{actual_caller_session}",
-                                    "conversationId": resolved_conv_id,
-                                    "messageId": m["messageId"],
-                                    "replyToMessageId": m.get("replyToMessageId"),
-                                    "task": existing_tid or None,
-                                    "taskId": existing_tid or None,
-                                    "deduplicated": True,
-                                    "waiting": False,
-                                    "status": m.get("status"),
-                                    "deliveryState": m.get("deliveryState"),
-                                    "recoveryState": w_rstate,
-                                    "receiptVerified": False,
-                                    "receiptDetail": m.get("receiptDetail", ""),
-                                    "receiptAnchor": None,
-                                    "autoResendAllowed": False,
-                                    "wakeChannel": m.get("wakeChannel", ""),
-                                    "routePolicy": m.get("routePolicy"),
-                                }
-            except (ValueError, PermissionError):
-                raise
-            except Exception:
-                pass
-        msg_kind = "notify" if resolved_mode == "notify" else "message"
-        msg_entry, deduplicated = conv_mod.reserve_or_dedup_message(
-            resolved_conv_id,
-            from_agent=actual_caller_agent,
-            from_session=actual_caller_session,
-            to_agent=target_agent,
-            to_session=target_session,
-            body_text=clean_text,
-            kind=msg_kind,
-            reply_to_message_id=resolved_reply_to,
-            task_id=matched_prepared_tid or send_id,
-            explicit_title=title,
-            route_policy=target_policy,
-            idempotency_key=idempotency_key,
-            can_retry_deferred=_legacy_task_allows_resend,
-        )
-        if deduplicated:
-            return {
-                "to": f"{target_agent}:{target_session}",
-                "from": f"{actual_caller_agent}:{actual_caller_session}",
-                "conversationId": resolved_conv_id,
-                "messageId": msg_entry["messageId"],
-                "replyToMessageId": msg_entry.get("replyToMessageId"),
-                "taskId": msg_entry.get("taskId"),
-                "deduplicated": True,
-                "status": msg_entry.get("status"),
-                "deliveryState": msg_entry.get("deliveryState"),
-                "receiptVerified": bool(msg_entry.get("receiptVerified", False)),
-                "receiptDetail": msg_entry.get("receiptDetail", ""),
-                "receiptAnchor": msg_entry.get("receiptAnchor"),
-                "wakeChannel": msg_entry.get("wakeChannel", ""),
-                "routePolicy": msg_entry.get("routePolicy"),
-                "autoResendAllowed": False,
-                **adapters.readback_failure_fields(msg_entry),
-            }
+                if deduplicated:
+                    dedup_tid = str(msg_entry.get("taskId") or "")
+                    live_dup = _live_send_state_overlay(dedup_tid, msg_entry) if dedup_tid else dict(msg_entry)
+                    return _build_dedup_send_response(
+                        target_agent=target_agent,
+                        target_session=target_session,
+                        actual_caller_agent=actual_caller_agent,
+                        actual_caller_session=actual_caller_session,
+                        state=live_dup,
+                        record_id=dedup_tid or None,
+                        resolved_conv_id=resolved_conv_id,
+                        message_id=msg_entry["messageId"],
+                        reply_to_message_id=msg_entry.get("replyToMessageId"),
+                    )
+                if not bound_dispatch and matched_prepared_tid is None:
+                    _clear_prewrite_send_record_for_retry(send_id)
+                now_slot = int(time.time())
+                idem_slot_base = {
+                    "version": 1,
+                    "idempotencyKey": idempotency_key,
+                    "scope": "conversation",
+                    "callerAgent": actual_caller_agent,
+                    "callerSession": actual_caller_session,
+                    "targetAgent": target_agent,
+                    "targetSession": target_session,
+                    "bodySha256": body_sha,
+                    "replyToMessageId": resolved_reply_to or None,
+                    "preparedTaskId": matched_prepared_tid,
+                    "requestedTopic": (existing_slot.get("requestedTopic") if existing_slot else requested_topic),
+                    "conversationId": resolved_conv_id,
+                    "messageId": msg_entry["messageId"],
+                    "sendId": send_id,
+                    "taskId": matched_prepared_tid or send_id,
+                    "status": "sending",
+                    "deliveryState": "sending",
+                    "receiptVerified": False,
+                    "receiptDetail": "",
+                    "receiptAnchor": None,
+                    "submitObserved": False,
+                    "autoResendAllowed": False,
+                    "wakeChannel": "",
+                    "routePolicy": target_policy,
+                    "createdAt": (existing_slot.get("createdAt", now_slot) if existing_slot else now_slot),
+                    "updatedAt": now_slot,
+                }
+                _save_idempotency_slot_unlocked(idem_slot_key, idem_slot_base)
+    else:
+        if resolved_conv_id is None and requested_new_conv:
+            created_conv = conv_mod.create_conversation(
+                from_agent=actual_caller_agent,
+                from_session=actual_caller_session,
+                to_agent=target_agent,
+                to_session=target_session,
+                topic=topic or title,
+            )
+            resolved_conv_id = created_conv["conversationId"]
+        if resolved_conv_id:
+            msg_kind = "notify" if resolved_mode == "notify" else "message"
+            msg_entry, _ = conv_mod.reserve_or_dedup_message(
+                resolved_conv_id,
+                from_agent=actual_caller_agent,
+                from_session=actual_caller_session,
+                to_agent=target_agent,
+                to_session=target_session,
+                body_text=clean_text,
+                kind=msg_kind,
+                reply_to_message_id=resolved_reply_to,
+                task_id=matched_prepared_tid or send_id,
+                explicit_title=title,
+                route_policy=target_policy,
+                idempotency_key=None,
+                can_retry_deferred=_legacy_task_allows_resend,
+            )
 
     # 区分立即尝试不等待（waitTimeoutSeconds=0）与有限期候投（waitTimeoutSeconds > 0）：
     # 仅在 wait_timeout_sec > 0 时计算 deliveryDeadlineEpoch 并穿透到原生执行器，
@@ -4390,6 +4846,24 @@ def send_message(
             or (bound_dispatch and adapters.OpenCodeTargetAdapter.pending_attempt(record))
         )
 
+    def _first_wait_reason(receipt: dict[str, Any]) -> Optional[tuple[str, str]]:
+        return _classify_waitable_preflight(
+            receipt,
+            resolved_mode=resolved_mode,
+            is_prepared_task=matched_prepared_tid is not None,
+            wait_timeout=wait_timeout_sec,
+            wait_timeout_explicit=wait_timeout_explicit,
+            gui_bin_executable=gui_bin_exec,
+        )
+
+    def _preflight_timed_out(receipt: dict[str, Any], detail: str) -> bool:
+        # 原生预检结束与 Python 收到结果之间也可能过期。只收口确定尚未写入的可等待结果。
+        return detail in {"preflight_timeout", "wait_timeout_before_write"} or (
+            initial_wait_deadline is not None
+            and time.time() >= initial_wait_deadline
+            and _first_wait_reason(receipt) is not None
+        )
+
     # 若关联 prepared 派单：在 deliver_wait_lock 下校验防重入/防取消后投递/防并发双发
     wait_entered_id: Optional[str] = None
     wait_response_payload: Optional[dict[str, Any]] = None
@@ -4404,7 +4878,7 @@ def send_message(
             if not acquired_prep_lock:
                 cur_prep = load_task(matched_prepared_tid)
                 if cur_prep.get("status") == "cancelled" or cur_prep.get("event") == "cancelled":
-                    return {
+                    return _finish_send_response({
                         "to": f"{target_agent}:{target_session}",
                         "from": f"{actual_caller_agent}:{actual_caller_session}",
                         "task": matched_prepared_tid,
@@ -4418,13 +4892,13 @@ def send_message(
                         "receiptDetail": "task_cancelled",
                         "submitObserved": False,
                         "autoResendAllowed": False,
-                    }
+                    })
                 if (
                     isinstance(cur_prep.get("inFlightAttempt"), dict)
                     or cur_prep.get("status") == "sending"
                     or cur_prep.get("cancelRequestedDuringInFlight") is True
                 ):
-                    return {
+                    return _finish_send_response({
                         "to": f"{target_agent}:{target_session}",
                         "from": f"{actual_caller_agent}:{actual_caller_session}",
                         "task": matched_prepared_tid,
@@ -4437,9 +4911,9 @@ def send_message(
                         "recoveryState": cur_prep.get("recoveryState") or "in_flight_cancel_requested",
                         "receiptVerified": False,
                         "autoResendAllowed": False,
-                    }
+                    })
                 if cur_prep.get("status") == "waiting_target" or cur_prep.get("deliveryState") == "waiting_target":
-                    return {
+                    return _finish_send_response({
                         "to": f"{target_agent}:{target_session}",
                         "from": f"{actual_caller_agent}:{actual_caller_session}",
                         "task": matched_prepared_tid,
@@ -4460,10 +4934,10 @@ def send_message(
                         "receiptVerified": False,
                         "submitObserved": False,
                         "autoResendAllowed": True,
-                    }
+                    })
                 dd_cur = cur_prep.get("dispatchDelivery")
                 if _already_sent(dd_cur):
-                    return {
+                    return _finish_send_response({
                         "to": f"{target_agent}:{target_session}",
                         "from": f"{actual_caller_agent}:{actual_caller_session}",
                         "task": matched_prepared_tid,
@@ -4476,7 +4950,7 @@ def send_message(
                         "receiptAnchor": dd_cur.get("receiptAnchor"),
                         "submitObserved": dd_cur.get("submitObserved") is True,
                         "autoResendAllowed": False,
-                    }
+                    })
                 raise RuntimeError("dispatch_lock_busy")
 
             with locked(prep_dir):
@@ -4491,7 +4965,7 @@ def send_message(
                         and cur_prep.get("submitObserved") is not True
                     )
                 ):
-                    return {
+                    return _finish_send_response({
                         "to": f"{target_agent}:{target_session}",
                         "from": f"{actual_caller_agent}:{actual_caller_session}",
                         "task": matched_prepared_tid,
@@ -4504,7 +4978,7 @@ def send_message(
                         "receiptDetail": "task_cancelled",
                         "submitObserved": False,
                         "autoResendAllowed": False,
-                    }
+                    })
                 if isinstance(cur_prep.get("inFlightAttempt"), dict):
                     _, need_launch_watcher_crashed, watcher_snapshot_crashed = _converge_crashed_inflight_locked(
                         prep_dir, cur_prep, source="send_message_crash_guard",
@@ -4539,7 +5013,7 @@ def send_message(
                 ):
                     residue = _is_unsubmitted_residue_receipt(cur_prep)
                     state = "unsubmitted_residue" if residue else "submitted_unconfirmed"
-                    return {
+                    return _finish_send_response({
                         "to": f"{target_agent}:{target_session}",
                         "from": f"{actual_caller_agent}:{actual_caller_session}",
                         "task": matched_prepared_tid,
@@ -4554,7 +5028,7 @@ def send_message(
                         "submitObserved": bool(cur_prep.get("submitObserved", False)),
                         "autoResendAllowed": False,
                         **adapters.readback_failure_fields(cur_prep),
-                    }
+                    })
                 elif cur_prep.get("status") == "waiting_target" or cur_prep.get("deliveryState") == "waiting_target":
                     wait_entered_id = matched_prepared_tid
                     wait_response_payload = {
@@ -4582,7 +5056,7 @@ def send_message(
                 else:
                     dd_cur = cur_prep.get("dispatchDelivery")
                     if _already_sent(dd_cur):
-                        return {
+                        return _finish_send_response({
                             "to": f"{target_agent}:{target_session}",
                             "from": f"{actual_caller_agent}:{actual_caller_session}",
                             "task": matched_prepared_tid,
@@ -4595,7 +5069,7 @@ def send_message(
                             "receiptAnchor": dd_cur.get("receiptAnchor"),
                             "submitObserved": dd_cur.get("submitObserved") is True,
                             "autoResendAllowed": False,
-                        }
+                        })
 
                 if bound_dispatch:
                     if cur_prep.get("status") != "prepared" or not isinstance(cur_prep.get("baseline"), dict):
@@ -4632,7 +5106,6 @@ def send_message(
                         with locked(prep_dir):
                             trec_post = load_task(matched_prepared_tid)
                             had_inflight_post = "inFlightAttempt" in trec_post
-                            trec_post.pop("inFlightAttempt", None)
                             mid_cancel_prep = bool(
                                 trec_post.get("status") == "cancelled"
                                 or trec_post.get("event") == "cancelled"
@@ -4647,6 +5120,7 @@ def send_message(
                                 and receipt.get("deliveryState") in {"deferred", "cancelled"}
                             )
                             if mid_cancel_prep or (is_pre_write_prep and r_det_prep in {"preflight_cancelled", "cancelled_before_write"}):
+                                trec_post.pop("inFlightAttempt", None)
                                 if receipt.get("receiptVerified") is True and receipt.get("deliveryState") == "delivered_verified":
                                     ch = str(receipt.get("wakeChannel") or "")
                                     trec_post["dispatchDelivery"] = {
@@ -4790,8 +5264,9 @@ def send_message(
                             elif (
                                 initial_wait_deadline is not None
                                 and is_pre_write_prep
-                                and r_det_prep in {"preflight_timeout", "wait_timeout_before_write"}
+                                and _preflight_timed_out(receipt, r_det_prep)
                             ):
+                                trec_post.pop("inFlightAttempt", None)
                                 now_to = round(time.time(), 3)
                                 to_status = str(receipt.get("status") or ("deferred_no_flash" if no_flash else "not_queued"))
                                 trec_post.pop("receiptBaseline", None)
@@ -4853,13 +5328,41 @@ def send_message(
                                         receipt, send_id, protocol.digest(clean_text)
                                     ) if bound_dispatch else {}
                                 )
+                                can_atomic_dispatch = bool(
+                                    trec_post.get("status") == "prepared"
+                                    and trec_post.get("targetAgent") == target_agent
+                                    and trec_post.get("targetSession") == target_session
+                                    and trec_post.get("sha256") == protocol.digest(clean_text)
+                                    and (
+                                        receipt.get("receiptVerified") is True
+                                        or receipt.get("deliveryState") == "delivered_verified"
+                                        or (
+                                            receipt.get("deliveryState") == "queued"
+                                            and receipt.get("submitObserved") is True
+                                        )
+                                        or (
+                                            receipt.get("submitObserved") is True
+                                            and receipt.get("deliveryState") not in {"submitted_unconfirmed", "unsubmitted_residue"}
+                                            and not (receipt.get("receiptBaseline") and not receipt.get("receiptVerified"))
+                                        )
+                                    )
+                                )
                                 if bound_record and trec_post.get("status") == "prepared":
+                                    trec_post.pop("inFlightAttempt", None)
                                     trec_post["dispatchDelivery"] = dict(bound_record, at=int(time.time()))
+                                    save_task(trec_post, "prepared")
+                                elif can_atomic_dispatch:
+                                    # 与移除 inFlightAttempt 在同一原子写盘内落盘 dispatchDelivery，消除实收后落盘间隙丢凭据窗口
+                                    trec_post.pop("inFlightAttempt", None)
+                                    trec_post["dispatchDelivery"] = _build_prepared_dispatch_delivery(
+                                        receipt, send_id, clean_text,
+                                    )
                                     save_task(trec_post, "prepared")
                                 elif trec_post.get("status") == "prepared" and (
                                     receipt.get("deliveryState") in {"submitted_unconfirmed", "unsubmitted_residue"}
                                     or (receipt.get("receiptBaseline") and not receipt.get("receiptVerified"))
                                 ):
+                                    trec_post.pop("inFlightAttempt", None)
                                     is_res_p2 = _is_unsubmitted_residue_receipt(receipt)
                                     extra_p2: dict[str, Any] = {}
                                     if receipt.get("submitProofFile"):
@@ -4894,32 +5397,22 @@ def send_message(
                                     )
                                 elif had_inflight_post:
                                     if is_pre_write_prep:
+                                        trec_post.pop("inFlightAttempt", None)
                                         trec_post.pop("receiptBaseline", None)
                                         trec_post.pop("sendAttemptedAt", None)
                                         trec_post["deliveryPhase"] = "deferred_pre_send"
-                                    save_task(trec_post, trec_post["status"])
+                                        save_task(trec_post, trec_post["status"])
+                                    elif receipt.get("submitObserved") is not True and not receipt.get("receiptBaseline"):
+                                        trec_post.pop("inFlightAttempt", None)
+                                        save_task(trec_post, trec_post["status"])
 
                 if wait_response_payload is None:
-                    wait_hit = _classify_waitable_preflight(
-                        receipt,
-                        resolved_mode=resolved_mode,
-                        is_prepared_task=True,
-                        wait_timeout=wait_timeout_sec,
-                        wait_timeout_explicit=wait_timeout_explicit,
-                        gui_bin_executable=gui_bin_exec,
-                    )
+                    wait_hit = _first_wait_reason(receipt)
                     if wait_hit is not None:
                         wait_reason, rec_state = wait_hit
                         now_f = round(time.time(), 3)
-                        # 首跳未返回 preflight_timeout 且仍留有有效余量时沿用同一绝对截止时间（不延长总期限）；
-                        # 若仅因轻量预检进程启动开销略越短阈值（且原生确凿返回可等待写前退避而非 preflight_timeout），
-                        # 则按进入 waiting_target 时刻起算等待窗口，保证短超时等待契约稳定。
-                        if initial_wait_deadline is not None and initial_wait_deadline > now_f + 0.05:
-                            wait_started = round(send_start_wall, 3)
-                            wait_deadline = initial_wait_deadline
-                        else:
-                            wait_started = now_f
-                            wait_deadline = round(wait_started + wait_timeout_sec, 3)
+                        wait_started = round(send_start_wall, 3)
+                        wait_deadline = initial_wait_deadline
                         wait_tok = uuid.uuid4().hex
                         pending_payload: dict[str, Any] = {
                             "recordId": matched_prepared_tid,
@@ -4960,7 +5453,7 @@ def send_message(
                                 or trec.get("cancelRequestedAt") is not None
                                 or _cancel_flag_exists(prep_dir)
                             ):
-                                return {
+                                return _finish_send_response({
                                     "to": f"{target_agent}:{target_session}",
                                     "from": f"{actual_caller_agent}:{actual_caller_session}",
                                     "task": matched_prepared_tid,
@@ -4973,7 +5466,7 @@ def send_message(
                                     "receiptDetail": "task_cancelled",
                                     "submitObserved": False,
                                     "autoResendAllowed": False,
-                                }
+                                })
                             _write_pending_delivery(prep_dir, pending_payload)
                             extra_fb = {"fallbackNotificationId": receipt["fallbackNotificationId"]} if receipt.get("fallbackNotificationId") else {}
                             save_task(
@@ -5041,9 +5534,9 @@ def send_message(
         if wait_entered_id is not None and wait_response_payload is not None:
             backend = _launch_deliver_wait(wait_entered_id)
             wait_response_payload["waitWorkerBackend"] = backend
-            return wait_response_payload
+            return _finish_send_response(wait_response_payload)
         if wait_response_payload is not None:
-            return wait_response_payload
+            return _finish_send_response(wait_response_payload)
     else:
         if not target_policy["allowed"]:
             receipt = {
@@ -5197,7 +5690,7 @@ def send_message(
                             elif (
                                 initial_wait_deadline is not None
                                 and is_pre_write_s
-                                and r_det_s in {"preflight_timeout", "wait_timeout_before_write"}
+                                and _preflight_timed_out(receipt, r_det_s)
                             ):
                                 now_ts = round(time.time(), 3)
                                 to_st_s = str(receipt.get("status") or ("deferred_no_flash" if no_flash else "not_queued"))
@@ -5250,7 +5743,7 @@ def send_message(
                     elif (
                         initial_wait_deadline is not None
                         and is_pre_write_s
-                        and r_det_s in {"preflight_timeout", "wait_timeout_before_write"}
+                        and _preflight_timed_out(receipt, r_det_s)
                     ):
                         now_ts = round(time.time(), 3)
                         to_st_s = str(receipt.get("status") or ("deferred_no_flash" if no_flash else "not_queued"))
@@ -5272,23 +5765,12 @@ def send_message(
             else:
                 receipt = adapters.wake_caller(desc, clean_text)
 
-        wait_hit = _classify_waitable_preflight(
-            receipt,
-            resolved_mode=resolved_mode,
-            is_prepared_task=False,
-            wait_timeout=wait_timeout_sec,
-            wait_timeout_explicit=wait_timeout_explicit,
-            gui_bin_executable=gui_bin_exec,
-        )
+        wait_hit = _first_wait_reason(receipt)
         if wait_hit is not None:
             wait_reason, rec_state = wait_hit
             now_f = round(time.time(), 3)
-            if initial_wait_deadline is not None and initial_wait_deadline > now_f + 0.05:
-                wait_started = round(send_start_wall, 3)
-                wait_deadline = initial_wait_deadline
-            else:
-                wait_started = now_f
-                wait_deadline = round(wait_started + wait_timeout_sec, 3)
+            wait_started = round(send_start_wall, 3)
+            wait_deadline = initial_wait_deadline
             wait_tok = uuid.uuid4().hex
             _record_send_message(desc, clean_text, receipt, allowed, caller_spec=f"{actual_caller_agent}:{actual_caller_session}", title=title)
             sdir = _wait_record_folder(send_id)
@@ -5362,7 +5844,7 @@ def send_message(
                     },
                 )
             backend = _launch_deliver_wait(send_id)
-            return _enter_waiting_target_response(
+            return _finish_send_response(_enter_waiting_target_response(
                 record_id=send_id,
                 target_agent=target_agent,
                 target_session=target_session,
@@ -5382,7 +5864,7 @@ def send_message(
                 resolved_conv_id=resolved_conv_id,
                 msg_entry=msg_entry,
                 resolved_reply_to=resolved_reply_to,
-            )
+            ))
 
     _record_send_message(desc, clean_text, receipt, allowed, caller_spec=f"{actual_caller_agent}:{actual_caller_session}", title=title)
     _save_one_way_receipt(desc, clean_text, receipt)
@@ -5403,16 +5885,19 @@ def send_message(
     }
     if matched_prepared_tid is not None:
         out["task"] = matched_prepared_tid
-    elif receipt.get("recoveryState") in {"wait_timeout", "cancelled", "unsubmitted_residue_readonly"} or receipt.get("deliveryState") == "cancelled":
-        out["task"] = send_id
+        out["taskId"] = matched_prepared_tid
+    else:
         out["sendId"] = send_id
+        out["taskId"] = send_id
+        if receipt.get("recoveryState") in {"wait_timeout", "cancelled", "unsubmitted_residue_readonly"} or receipt.get("deliveryState") == "cancelled":
+            out["task"] = send_id
     if resolved_conv_id:
         out["conversationId"] = resolved_conv_id
     if msg_entry is not None:
         out["messageId"] = msg_entry["messageId"]
     if resolved_reply_to:
         out["replyToMessageId"] = resolved_reply_to
-    return out
+    return _finish_send_response(out)
 
 
 def reply_message(
@@ -6233,7 +6718,7 @@ def _settle_inline_observation_locked(
             inlineReady=False,
             inlineReturned=False,
             receiptVerified=False,
-            receiptDetail="user_interrupted",
+            receiptDetail=obs.interruption_reason or "user_interrupted",
             wakeChannel="inline_result",
             autoResendAllowed=False,
         )
@@ -7633,6 +8118,8 @@ def watch(key: str, settle_map: Optional[dict[str, float]] = None) -> None:
                 return
             if obs.kind == "interrupted":
                 rec.update(event="interrupted")
+                if obs.interruption_reason:
+                    rec["receiptDetail"] = obs.interruption_reason
                 _record_barrier_member_and_maybe_wake(rec, member_status="interrupted")
                 return
             if obs.kind == "error":
@@ -7910,6 +8397,7 @@ def diagnose_task_recovery(task: dict[str, Any], path: Path) -> dict[str, Any]:
     """纯只读单任务恢复诊断：不写盘、不建锁、不拉进程、不发通知。"""
     st = str(task.get("status") or "")
     ev = str(task.get("event") or "")
+    interruption = "unrelated_system_message" if task.get("receiptDetail") == "unrelated_system_message" else "user_interrupted"
     mode = str(task.get("mode") or "desktop")
     worker_active = worker_lock_active(path)
     proto_active, proto_kind = _protocol_worker_active(task, path) if (mode == "protocol" and st in {"starting", "working"}) else (worker_active, "worker_lock")
@@ -7939,7 +8427,7 @@ def diagnose_task_recovery(task: dict[str, Any], path: Path) -> dict[str, Any]:
             if st == "cancelled" or ev == "cancelled":
                 base.update(state="terminal_cancelled", reason="task_cancelled", action="none", canAutoRecover=False)
             else:
-                base.update(state="terminal_interrupted", reason="user_interrupted", action="none", canAutoRecover=False)
+                base.update(state="terminal_interrupted", reason=interruption, action="none", canAutoRecover=False)
             return base
 
     if st in {"starting", "watching", "working", "watch_failed", "launch_failed"}:
@@ -7948,7 +8436,7 @@ def diagnose_task_recovery(task: dict[str, Any], path: Path) -> dict[str, Any]:
             if grp_term == "cancelled":
                 base.update(state="terminal_cancelled", reason="task_cancelled", action="none", canAutoRecover=False)
             else:
-                base.update(state="terminal_interrupted", reason="user_interrupted", action="none", canAutoRecover=False)
+                base.update(state="terminal_interrupted", reason=interruption, action="none", canAutoRecover=False)
             return base
 
     if isinstance(task.get("inFlightAttempt"), dict):

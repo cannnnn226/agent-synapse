@@ -1384,3 +1384,403 @@ time.sleep(30)
         self.assertEqual(bus.load_task(l_cq)["status"], "cancelled")
         self.assertTrue(bus.load_task(l_cq)["receiptVerified"])
         self.assertEqual(sum(c[1] == "queue" for c in self.commands), 1)
+
+    def test_stable_idempotency_plain_new_existing_and_boundaries(self):
+        """P0 幂等回归：普通无会话 send、newConversation=true 与已有对话同键重试稳定复用原标识，
+        覆盖提交超时迟到实收、残文、冲突、并发、可重试写前退避、无键行为、CLI/MCP 跨入口一致与发起方隔离。"""
+        import threading
+        from synapse import conversations
+
+        caller_a = f"codex:{self.thread}"
+        caller_b = "codex:33333333-3333-4333-8333-333333333333"
+        target_alt = self.fx._create_agy_session("alt-lead")
+        _ = target_alt
+
+        def bg_count() -> int:
+            return sum(cmd[1] == "bg-send" for cmd in self.commands)
+
+        def user_hits(text_needle: str) -> int:
+            return sum(
+                r["type"] == "USER_INPUT" and text_needle in r["content"]
+                for r in adapters.AGYTargetAdapter._read_rows(self.log)
+            )
+
+        # 1) 提交超时后的迟到实收 + 残文：覆盖 plain / new / existing 三种范围
+        for kind_name, reply_code, late_arrive in (
+            ("submitted_unconfirmed", "submit_unconfirmed_skylight_cleared", True),
+            ("unsubmitted_residue", "write_unverified_session_changed", False),
+        ):
+            for scope in ("plain", "new", "existing"):
+                self.commands.clear()
+                self.reply = reply_code
+                self.suffix = None
+                body = f"idem-{kind_name}-{scope}"
+                ikey = f"key-{kind_name}-{scope}"
+                convs_before = len(conversations.list_conversations())
+                arg = {
+                    "from": caller_a,
+                    "to": "agy:lead",
+                    "text": body,
+                    "mode": "app",
+                    "window": "Origin",
+                    "noFlash": True,
+                    "waitTimeoutSeconds": 0,
+                    "idempotencyKey": ikey,
+                }
+                if scope != "plain":
+                    arg["newConversation"] = True
+                first_res = _run_mcp("synapse_send", arg)
+                self.assertFalse(first_res["isError"], first_res)
+                first = first_res["data"]
+                self.assertEqual(first["deliveryState"], kind_name)
+                self.assertFalse(first["autoResendAllowed"])
+                self.assertEqual(bg_count(), 1)
+                self.assertTrue(first.get("sendId"))
+                self.assertEqual(first["taskId"], first["sendId"])
+                self.assertEqual(first["receiptId"], first["sendId"])
+
+                if late_arrive:
+                    self._append(body)
+                    self.suffix = ""
+
+                retry_arg = dict(arg)
+                if scope == "existing":
+                    retry_arg.pop("newConversation", None)
+                    retry_arg["conversationId"] = first["conversationId"]
+                retry_res = _run_mcp("synapse_send", retry_arg)
+                self.assertFalse(retry_res["isError"], retry_res)
+                retry = retry_res["data"]
+                self.assertTrue(retry["deduplicated"])
+                self.assertFalse(retry["autoResendAllowed"])
+                self.assertEqual(retry["sendId"], first["sendId"])
+                self.assertEqual(retry["taskId"], first["taskId"])
+                self.assertEqual(retry["receiptId"], first["receiptId"])
+                self.assertEqual(bg_count(), 1)
+                self.assertEqual(user_hits(body), 1 if late_arrive else 0)
+                if scope != "plain":
+                    self.assertEqual(retry["conversationId"], first["conversationId"])
+                    self.assertEqual(retry["messageId"], first["messageId"])
+                    self.assertEqual(len(conversations.list_conversations()), convs_before + 1)
+
+                # CLI 跨入口同键重试同样复用原标识且不二次投递
+                cli_cmd = [
+                    "send", "--from", caller_a, "--to", "agy:lead", "--text", body,
+                    "--mode", "app", "--window", "Origin", "--no-flash", "--wait-timeout", "0",
+                    "--idempotency-key", ikey,
+                ]
+                if scope == "new":
+                    cli_cmd.append("--new-conversation")
+                elif scope == "existing":
+                    cli_cmd += ["--conversation", first["conversationId"]]
+                cli_res = _run_cli(cli_cmd)
+                self.assertEqual(cli_res["code"], 0, cli_res)
+                cli_retry = cli_res["data"]
+                self.assertTrue(cli_retry["deduplicated"])
+                self.assertEqual(cli_retry["sendId"], first["sendId"])
+                self.assertEqual(bg_count(), 1)
+
+                if late_arrive:
+                    # 凭借复用的原 receiptId 只读复核即可收敛迟到实收，之后再次同键读取直接返回已实收
+                    rechecked = bus.wake_retry(retry["receiptId"], caller_spec=caller_a)
+                    self.assertTrue(rechecked["receiptVerified"])
+                    self.assertEqual(rechecked["deliveryState"], "delivered_verified")
+                    self.assertEqual(bg_count(), 1)
+                    after_conv = _run_mcp("synapse_send", retry_arg)["data"]
+                    self.assertTrue(after_conv["deduplicated"])
+                    self.assertTrue(after_conv["receiptVerified"])
+                    self.assertEqual(after_conv["deliveryState"], "delivered_verified")
+                    self.assertEqual(after_conv["sendId"], first["sendId"])
+                    self.assertEqual(bg_count(), 1)
+
+                # 2) 同发起方同键冲突（正文/目标/范围变更）必须拒绝且 0 次新增发送
+                conflict_variants = [dict(retry_arg, text=body + "-changed")]
+                if scope == "plain":
+                    conflict_variants.append(dict(retry_arg, to="agy:alt-lead"))
+                    conflict_variants.append(dict(retry_arg, newConversation=True))
+                elif scope == "new":
+                    conflict_variants.append(dict(retry_arg, to="agy:alt-lead"))
+                    conflict_variants.append(dict(retry_arg, topic="different-topic"))
+                    plain_conflict = dict(arg)
+                    plain_conflict.pop("newConversation", None)
+                    conflict_variants.append(plain_conflict)
+                else:
+                    conflict_variants.append(dict(retry_arg, replyTo=first["messageId"]))
+                    plain_conflict = dict(arg)
+                    plain_conflict.pop("newConversation", None)
+                    plain_conflict.pop("conversationId", None)
+                    conflict_variants.append(plain_conflict)
+                    # 已有对话内切到非参与方目标先由参与方鉴权拦截，同样零发送
+                    non_part = _run_mcp("synapse_send", dict(retry_arg, to="agy:alt-lead"))
+                    self.assertTrue(non_part["isError"])
+                    self.assertEqual(non_part["data"]["error"], "conversation_target_not_participant")
+                for bad in conflict_variants:
+                    err = _run_mcp("synapse_send", bad)
+                    self.assertTrue(err["isError"], f"{scope} expected conflict for {bad}")
+                    self.assertEqual(err["data"]["error"], "idempotency_key_conflict")
+                self.assertEqual(bg_count(), 1)
+
+        # 3) 发起方隔离：不同发起方使用同一 idempotencyKey（plain 与 newConversation=true）互不冲突、不复用
+        self.commands.clear()
+        self.reply, self.suffix = "submit_unconfirmed_skylight_cleared", ""
+        iso_a = _run_mcp("synapse_send", {
+            "from": caller_a, "to": "agy:lead", "text": "shared-key-body", "mode": "app",
+            "window": "Origin", "noFlash": True, "waitTimeoutSeconds": 0, "idempotencyKey": "shared-key-plain",
+        })["data"]
+        iso_b = _run_mcp("synapse_send", {
+            "from": caller_b, "to": "agy:lead", "text": "shared-key-body", "mode": "app",
+            "window": "Origin", "noFlash": True, "waitTimeoutSeconds": 0, "idempotencyKey": "shared-key-plain",
+        })["data"]
+        self.assertFalse(iso_b.get("deduplicated", False))
+        self.assertNotEqual(iso_a["sendId"], iso_b["sendId"])
+        self.assertEqual(bg_count(), 2)
+
+        new_a = _run_mcp("synapse_send", {
+            "from": caller_a, "to": "agy:lead", "text": "shared-key-new", "mode": "app",
+            "window": "Origin", "noFlash": True, "waitTimeoutSeconds": 0,
+            "newConversation": True, "idempotencyKey": "shared-key-new",
+        })["data"]
+        new_b = _run_mcp("synapse_send", {
+            "from": caller_b, "to": "agy:lead", "text": "shared-key-new", "mode": "app",
+            "window": "Origin", "noFlash": True, "waitTimeoutSeconds": 0,
+            "newConversation": True, "idempotencyKey": "shared-key-new",
+        })["data"]
+        self.assertFalse(new_b.get("deduplicated", False))
+        self.assertNotEqual(new_a["conversationId"], new_b["conversationId"])
+        self.assertNotEqual(new_a["sendId"], new_b["sendId"])
+
+        # 4) 明确可重试的写前退避（deferred_busy）：plain 与 newConversation=true 重试均复用原请求标识且成功送达
+        for scope in ("plain", "new"):
+            self.commands.clear()
+            self.reply, self.suffix = "deferred_busy", None
+            base_arg = {
+                "from": caller_a, "to": "agy:lead", "text": f"retry-prewrite-{scope}", "mode": "app",
+                "window": "Origin", "noFlash": True, "waitTimeoutSeconds": 0,
+                "idempotencyKey": f"key-prewrite-{scope}",
+            }
+            if scope == "new":
+                base_arg["newConversation"] = True
+            d1 = _run_mcp("synapse_send", base_arg)["data"]
+            self.assertEqual(d1["deliveryState"], "deferred")
+            self.assertTrue(d1["autoResendAllowed"])
+            self.assertEqual(bg_count(), 1)
+            self.reply, self.suffix = "submit_unconfirmed_skylight_cleared", ""
+            d2 = _run_mcp("synapse_send", base_arg)["data"]
+            self.assertFalse(d2.get("deduplicated", False))
+            self.assertTrue(d2["receiptVerified"])
+            self.assertEqual(d2["sendId"], d1["sendId"])
+            self.assertEqual(d2["taskId"], d1["taskId"])
+            self.assertEqual(d2["receiptId"], d1["sendId"])
+            if scope == "new":
+                self.assertEqual(d2["conversationId"], d1["conversationId"])
+                self.assertEqual(d2["messageId"], d1["messageId"])
+            self.assertEqual(bg_count(), 2)
+            # 成功后再次同键重试只读去重，不再发第三次
+            d3 = _run_mcp("synapse_send", base_arg)["data"]
+            self.assertTrue(d3["deduplicated"])
+            self.assertTrue(d3["receiptVerified"])
+            self.assertEqual(d3["sendId"], d1["sendId"])
+            self.assertEqual(bg_count(), 2)
+
+        # 5) 无幂等键行为不变：两次相同请求仍各自生成新 sendId / 新对话
+        self.commands.clear()
+        self.reply, self.suffix = "submit_unconfirmed_skylight_cleared", ""
+        nk1 = _run_mcp("synapse_send", {
+            "from": caller_a, "to": "agy:lead", "text": "no-key-plain", "mode": "app",
+            "window": "Origin", "noFlash": True, "waitTimeoutSeconds": 0,
+        })["data"]
+        nk2 = _run_mcp("synapse_send", {
+            "from": caller_a, "to": "agy:lead", "text": "no-key-plain", "mode": "app",
+            "window": "Origin", "noFlash": True, "waitTimeoutSeconds": 0,
+        })["data"]
+        self.assertNotEqual(nk1["sendId"], nk2["sendId"])
+        self.assertEqual(bg_count(), 2)
+
+        # 6) 并发同键竞争（plain 与 newConversation=true）：严格只触发 1 次底层 bg-send、最多建 1 个对话
+        for scope in ("plain", "new"):
+            self.commands.clear()
+            self.reply, self.suffix = "submit_unconfirmed_skylight_cleared", ""
+            convs_before = len(conversations.list_conversations())
+            entered = threading.Event()
+            release = threading.Event()
+            orig_exec = self._execute
+
+            def _slow_exec(command, **kw):
+                if len(command) > 1 and command[1] == "bg-send":
+                    entered.set()
+                    release.wait(timeout=3.0)
+                return orig_exec(command, **kw)
+
+            results: list[dict] = []
+            errors: list[Exception] = []
+
+            def _worker():
+                try:
+                    results.append(bus.send_message(
+                        "agy:lead", f"concurrent-{scope}", caller_spec=caller_a, mode="app",
+                        window_title="Origin", no_flash=True, wait_timeout=0,
+                        new_conversation=(scope == "new"), idempotency_key=f"key-concurrent-{scope}",
+                    ))
+                except Exception as exc:
+                    errors.append(exc)
+
+            with mock.patch.object(adapters, "_run", side_effect=_slow_exec):
+                t1 = threading.Thread(target=_worker)
+                t2 = threading.Thread(target=_worker)
+                t1.start()
+                self.assertTrue(entered.wait(timeout=3.0))
+                t2.start()
+                t2.join(timeout=3.0)
+                release.set()
+                t1.join(timeout=3.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            self.assertEqual(bg_count(), 1)
+            self.assertEqual(sum(1 for r in results if r.get("deduplicated") is True), 1)
+            self.assertEqual(results[0]["sendId"], results[1]["sendId"])
+            if scope == "new":
+                self.assertEqual(results[0]["conversationId"], results[1]["conversationId"])
+                self.assertEqual(results[0]["messageId"], results[1]["messageId"])
+                self.assertEqual(len(conversations.list_conversations()), convs_before + 1)
+
+    def test_stable_prepared_dispatch_crash_persistence_boundaries_and_negative_controls(self):
+        """P0 派单实收后落盘间隙退出恢复回归：覆盖真实持久化边界故障注入、启动恢复、
+        原回复提取、仅投一次，以及外部同文与非原发起方归属阴性对照。"""
+        from tests.test_r10_routing_conversations import _agy_planner_row
+
+        caller = f"codex:{self.thread}"
+        stranger = "codex:33333333-3333-4333-8333-333333333333"
+        old_settle = os.environ.get("SYNAPSE_SETTLE_SECONDS")
+        os.environ["SYNAPSE_SETTLE_SECONDS"] = "0.02"
+        self.addCleanup(
+            lambda: os.environ.pop("SYNAPSE_SETTLE_SECONDS", None)
+            if old_settle is None else os.environ.__setitem__("SYNAPSE_SETTLE_SECONDS", old_settle)
+        )
+
+        def bg_count() -> int:
+            return sum(cmd[1] == "bg-send" for cmd in self.commands)
+
+        # 边界 1：wake_caller 返回 receiptVerified=True 后、_record_send_message 处中断退出
+        self.commands.clear()
+        self.reply, self.suffix = "submit_unconfirmed_skylight_cleared", ""
+        prep1 = bus.prepare(caller, "agy:lead", "crash-after-wake", wake_mode="app", no_flash=True, return_via="inline")
+        k1 = prep1["task"]
+        arg1 = {
+            "from": caller, "to": "agy:lead", "mode": "app", "window": "Origin",
+            "noFlash": True, "waitTimeoutSeconds": 0, "task": k1, "text": prep1["marker"] + "crash-after-wake",
+        }
+        verified_before_exit = {}
+
+        def _stop_at_record(desc, text, rec_obj, *a, **kw):
+            verified_before_exit.update(rec_obj)
+            raise SystemExit(77)
+
+        with self.assertRaises(SystemExit) as cm1:
+            with mock.patch.object(bus, "_record_send_message", side_effect=_stop_at_record):
+                _run_mcp("synapse_send", arg1)
+        self.assertEqual(cm1.exception.code, 77)
+        self.assertTrue(verified_before_exit.get("receiptVerified"))
+        durable1 = bus.load_task(k1)
+        self.assertTrue(isinstance(durable1.get("dispatchDelivery"), dict) and durable1["dispatchDelivery"].get("submitObserved"))
+        self.assertNotIn("inFlightAttempt", durable1)
+
+        step1 = 1 + max((r["step_index"] for r in adapters.AGYTargetAdapter._read_rows(self.log)), default=0)
+        _append_jsonl(self.log, _agy_planner_row(step1, "ok-boundary-1"))
+        bus.recover_tasks(source="startup")
+        # 归属阴性对照：非原发起方禁止 confirm / result / send
+        with self.assertRaisesRegex(PermissionError, "wrong_owner"):
+            bus.confirm(k1, caller_spec=stranger, no_launch=True)
+        with self.assertRaisesRegex(PermissionError, "wrong_owner"):
+            bus.result_of(k1, caller_spec=stranger, wait_seconds=1)
+        with self.assertRaisesRegex(PermissionError, "wrong_owner"):
+            bus.send_message("agy:lead", arg1["text"], caller_spec=stranger, task_id=k1, mode="app", window_title="Origin", no_flash=True)
+
+        conf1 = bus.confirm(k1, caller_spec=caller, no_launch=True)
+        self.assertEqual(conf1["status"], "watching")
+        res1 = bus.result_of(k1, caller_spec=caller, wait_seconds=1)
+        self.assertEqual(res1["text"], "ok-boundary-1")
+        self.assertEqual(res1["deliveryState"], "returned_inline")
+        dup1 = _run_mcp("synapse_send", arg1)["data"]
+        self.assertTrue(dup1["deduplicated"])
+        self.assertEqual(bg_count(), 1)
+
+        # 边界 2：在原子落盘 dispatchDelivery（os.replace）前退出 -> 原 inFlightAttempt 完好保留，启动恢复自动收敛并可取原回复
+        self.commands.clear()
+        self.reply, self.suffix = "submit_unconfirmed_skylight_cleared", ""
+        prep2 = bus.prepare(caller, "agy:lead", "crash-before-replace", wake_mode="app", no_flash=True, return_via="inline")
+        k2 = prep2["task"]
+        arg2 = {
+            "from": caller, "to": "agy:lead", "mode": "app", "window": "Origin",
+            "noFlash": True, "waitTimeoutSeconds": 0, "task": k2, "text": prep2["marker"] + "crash-before-replace",
+        }
+        orig_replace = os.replace
+        tpath2 = str(bus.task_folder(k2) / "task.json")
+
+        def _crash_on_dispatch_replace(src_p, dst_p):
+            if str(dst_p) == tpath2:
+                try:
+                    cand = json.loads(Path(src_p).read_text(encoding="utf-8"))
+                    if isinstance(cand, dict) and isinstance(cand.get("dispatchDelivery"), dict):
+                        raise SystemExit(78)
+                except SystemExit:
+                    raise
+                except Exception:
+                    pass
+            return orig_replace(src_p, dst_p)
+
+        with self.assertRaises(SystemExit) as cm2:
+            with mock.patch.object(os, "replace", side_effect=_crash_on_dispatch_replace):
+                _run_mcp("synapse_send", arg2)
+        self.assertEqual(cm2.exception.code, 78)
+        durable2 = bus.load_task(k2)
+        self.assertIsInstance(durable2.get("inFlightAttempt"), dict)
+        self.assertTrue(durable2["inFlightAttempt"].get("submitObserved"))
+        self.assertNotIn("dispatchDelivery", durable2)
+
+        step2 = 1 + max((r["step_index"] for r in adapters.AGYTargetAdapter._read_rows(self.log)), default=0)
+        _append_jsonl(self.log, _agy_planner_row(step2, "ok-boundary-2"))
+        rec2 = bus.recover_tasks(source="startup")
+        self.assertIn(k2, rec2["convergedReceipts"])
+        with self.assertRaisesRegex(PermissionError, "wrong_owner"):
+            bus.result_of(k2, caller_spec=stranger, wait_seconds=1)
+        conf2 = bus.confirm(k2, caller_spec=caller, no_launch=True)
+        self.assertEqual(conf2["status"], "watching")
+        res2 = bus.result_of(k2, caller_spec=caller, wait_seconds=1)
+        self.assertEqual(res2["text"], "ok-boundary-2")
+        self.assertEqual(res2["deliveryState"], "returned_inline")
+        dup2 = _run_mcp("synapse_send", arg2)["data"]
+        self.assertTrue(dup2["deduplicated"])
+        self.assertEqual(bg_count(), 1)
+
+        # 阴性对照 1：从未由 Synapse 投递的 prepared 任务出现外部同文，恢复与 confirm 均不得认领
+        self.commands.clear()
+        prep_ext = bus.prepare(caller, "agy:lead", "external-forged-body", wake_mode="app", no_flash=True, return_via="inline")
+        k_ext = prep_ext["task"]
+        step_ext = self._append(prep_ext["marker"] + "external-forged-body")
+        _append_jsonl(self.log, _agy_planner_row(step_ext + 1, "forged-reply"))
+        rec_ext = bus.recover_tasks(source="startup")
+        self.assertNotIn(k_ext, rec_ext["convergedReceipts"])
+        with self.assertRaisesRegex(ValueError, "unsent_prepared_task_not_dispatched_by_synapse"):
+            bus.confirm(k_ext, caller_spec=caller, no_launch=True)
+        with self.assertRaisesRegex(ValueError, "no_confirmed_receipt"):
+            bus.result_of(k_ext, caller_spec=caller, wait_seconds=1)
+        self.assertEqual(bg_count(), 0)
+
+        # 阴性对照 2：无提交证明（rpc_response_lost, submitObserved=False）后出现外部同文，绝不误认实收
+        self.commands.clear()
+        self.reply, self.suffix = "rpc_response_lost", None
+        prep_unp = bus.prepare(caller, "agy:lead", "unproven-crash-body", wake_mode="app", no_flash=True, return_via="inline")
+        k_unp = prep_unp["task"]
+        unp_res = _run_mcp("synapse_send", {
+            "from": caller, "to": "agy:lead", "mode": "app", "window": "Origin",
+            "noFlash": True, "waitTimeoutSeconds": 0, "task": k_unp, "text": prep_unp["marker"] + "unproven-crash-body",
+        })["data"]
+        self.assertEqual(unp_res["deliveryState"], "submitted_unconfirmed")
+        self.assertFalse(unp_res["submitObserved"])
+        step_unp = self._append(prep_unp["marker"] + "unproven-crash-body")
+        _append_jsonl(self.log, _agy_planner_row(step_unp + 1, "unproven-reply"))
+        rec_unp = bus.recover_tasks(source="startup")
+        self.assertNotIn(k_unp, rec_unp["convergedReceipts"])
+        with self.assertRaisesRegex(ValueError, "dispatch_submitted_unconfirmed|no_confirmed_receipt"):
+            bus.result_of(k_unp, caller_spec=caller, wait_seconds=1)
+        self.assertEqual(bg_count(), 1)

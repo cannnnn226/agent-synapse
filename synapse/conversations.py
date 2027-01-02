@@ -501,6 +501,8 @@ def _apply_receipt_fields(entry: dict[str, Any], receipt: dict[str, Any], now: i
         entry["deliveryState"] = receipt["deliveryState"]
     if receipt.get("receiptVerified") is not None:
         entry["receiptVerified"] = bool(receipt["receiptVerified"])
+    if "submitObserved" in receipt and receipt.get("submitObserved") is not None:
+        entry["submitObserved"] = bool(receipt["submitObserved"])
     if receipt.get("receiptDetail") is not None:
         entry["receiptDetail"] = str(receipt["receiptDetail"])
     if "receiptAnchor" in receipt:

@@ -434,6 +434,20 @@ class TestAGYLifecycle(unittest.TestCase):
         self._append(late)
         self.assertEqual((adapter.observe(task).sequence, adapter.observe(task).text), (836, "OWN_REPLY"))
 
+    def test_unrelated_system_request_interrupts_watcher_without_waking(self) -> None:
+        key = self._prepare_and_bind(840, "watch")["task"]
+        self._append(_bg_finish_row(841, "previous-task"))
+        self._append(_planner_row(842, "UNRELATED_REPLY"))
+        with mock.patch.object(protocol, "SETTLE", {"stop": 0.02, "interrupted": 0.02}), \
+             mock.patch.object(adapters, "wake_caller", side_effect=AssertionError("wrong turn")):
+            bus.watch(key)
+        task = bus.load_task(key)
+        self.assertEqual(task["status"], "interrupted")
+        self.assertNotIn("replySha256", task)
+        info = bus.diagnose_task_recovery(task, bus.task_folder(key))
+        self.assertEqual(info["reason"], "unrelated_system_message")
+        self.assertFalse(info["canAutoRecover"])
+
     def test_watcher_recovery_and_server_restart_notice(self) -> None:
         """监听重启恢复仍能完整重放后台任务状态，且服务端重启通知会清空已中止的后台任务。"""
         prep = self._prepare_and_bind(400, "recovery test")

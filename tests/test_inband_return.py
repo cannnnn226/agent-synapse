@@ -598,6 +598,41 @@ class TestInBandResultReturn(unittest.TestCase):
         t2.join(timeout=2)
         self.assertEqual(bus.load_task(tid_int)["status"], "interrupted")
 
+    def test_agy_unrelated_system_request_before_reply_or_claim_or_reread(self) -> None:
+        """同一会话里第二个请求也可能来自系统。不得错收，已领取的原答仍须可复查。"""
+        def append(step, kind, source, text):
+            _append_agy_row(self.tpath, dict(step_index=step, type=kind, source=source, status="DONE", content=text))
+
+        for anchor, timing in [(350, "before_reply"), (360, "before_claim"), (370, "after_claim")]:
+            with self.subTest(timing=timing):
+                key, prep, _ = self._dispatch_inline_task(timing, via="mcp", new_conversation=True, next_step=anchor)
+                args = {"task": key, "from": self.caller_spec, "waitSeconds": 1}
+                if timing != "before_reply":
+                    append(anchor + 1, "PLANNER_RESPONSE", "MODEL", "OWN_REPLY")
+                if timing == "after_claim":
+                    first = mcp_server.dispatch_tool("synapse_result", args)
+                    self.assertEqual((first["text"], first["firstInlineReturn"]), ("OWN_REPLY", True))
+                append(anchor + 2, "SYSTEM_MESSAGE", "SYSTEM",
+                       "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                       "<SYSTEM_MESSAGE>\n[Message] timestamp=2027-01-01T18:07:53Z sender=system "
+                       "priority=MESSAGE_PRIORITY_HIGH content=other request\n</SYSTEM_MESSAGE>")
+                append(anchor + 3, "PLANNER_RESPONSE", "MODEL", "UNRELATED_REPLY")
+                if timing == "before_reply":
+                    with self.assertRaisesRegex(ValueError, "^task_interrupted$"):
+                        mcp_server.dispatch_tool("synapse_result", args)
+                    saved = bus.load_task(key)
+                    self.assertFalse(saved["inlineReturned"])
+                    self.assertNotIn("replySha256", saved)
+                    self.assertEqual(saved["receiptDetail"], "unrelated_system_message")
+                else:
+                    reply = mcp_server.dispatch_tool("synapse_result", args)
+                    self.assertEqual((reply["text"], reply["replySequence"]), ("OWN_REPLY", anchor + 1))
+                    self.assertEqual(reply["firstInlineReturn"], timing == "before_claim")
+                    self.assertEqual(bus.load_task(key)["replySha256"], protocol.digest("OWN_REPLY"))
+                messages = conv_mod.get_conversation(prep["conversationId"])["messages"]
+                self.assertEqual(sum(m["kind"] == "task_inline_result" for m in messages), int(timing != "before_reply"))
+                self.assertNotIn("UNRELATED_REPLY", json.dumps(messages))
+
     def test_inline_concurrent_readers(self) -> None:
         task_id, prep, _ = self._dispatch_inline_task("并发多读者安全读终答", via="mcp", new_conversation=True, next_step=400)
         def finish_later() -> None:
