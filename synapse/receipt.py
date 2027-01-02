@@ -927,25 +927,32 @@ def _find_claim_owners_for_anchor(
 def codex_anchor_uncontested(
     home: Path, claim_id: str, session: str, expected_sha: str, baseline: dict[str, Any], scan: dict[str, Any],
 ) -> bool:
+    return anchor_uncontested(home, "codex", claim_id, session, expected_sha, baseline, scan)
+
+
+def anchor_uncontested(
+    home: Path, agent: str, claim_id: str, session: str, expected_sha: str, baseline: dict[str, Any],
+    scan: dict[str, Any], *, require_owner: bool = False,
+) -> bool:
     """审计不创建锁或账本。已有其他归属、同文竞争或读失败均不足以证实历史单。"""
     try:
-        store_id, dev = _canonical_store_with_dev("codex", session, baseline)
+        store_id, dev = _canonical_store_with_dev(agent, session, baseline)
         if scan.get("storeId") != store_id:
             return False
         claims = _read_json_file(home / "receipt_claims.json")
         owners = _find_claim_owners_for_anchor(
-            claims, "codex", session, store_id, scan["anchors"][0], current_dev=dev,
+            claims, agent, session, store_id, scan["anchors"][0], current_dev=dev,
         )
-        if owners - {claim_id}:
+        if owners - {claim_id} or (require_owner and not owners):
             return False
         for key, entry in _read_json_file(home / "receipt_inflight.json").items():
             if not isinstance(entry, dict):
                 return False
-            if _inflight_entry_matches_store(entry, "codex", session, store_id, expected_sha, current_dev=dev):
+            if _inflight_entry_matches_store(entry, agent, session, store_id, expected_sha, current_dev=dev):
                 if key != claim_id or len(_extract_attempt_tokens(entry)) > 1:
                     return False
         return True
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
         return False
 
 

@@ -5,10 +5,11 @@ import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Optional
 
-from . import adapters, protocol, receipt as receipt_mod
+from . import adapters, agy_sidecar, protocol, receipt as receipt_mod
 
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 
@@ -78,12 +79,26 @@ def _inspect_submit_proofs(tdir: Path, expected_sha: str) -> list[dict[str, Any]
         return []
     out: list[dict[str, Any]] = []
     for pf in sorted(tdir.glob("submit-proof-*.json")):
+        try:
+            info = pf.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+                continue
+        except OSError:
+            continue
         po = _load_json(pf)
         if not po:
             out.append({"file": pf.name, "valid": False, "reason": "corrupt"})
             continue
         p_sha = str(po.get("expectedSha256") or "").lower()
-        valid = bool(po.get("submitObserved") is True and (not expected_sha or p_sha == expected_sha.lower()))
+        detail = po.get("submitDetail")
+        valid = bool(
+            po.get("submitObserved") is True and expected_sha and p_sha == expected_sha.lower()
+            and isinstance(detail, str)
+            and (detail in adapters._PROVEN_CLEARED_BG_DETAILS or detail in adapters._VALID_VERIFIED_BG_DETAILS)
+            and po.get("transport") != adapters.AGY_SIDECAR and "sidecarRequest" not in po
+            and pf.name == f"submit-proof-{po.get('attemptId')}.json"
+        )
         out.append({
             "file": pf.name,
             "valid": valid,
@@ -95,6 +110,54 @@ def _inspect_submit_proofs(tdir: Path, expected_sha: str) -> list[dict[str, Any]
     return out
 
 
+def _audit_sidecar(folder: Path, task: dict, saved: dict, *, dispatch: bool,
+                   sha_counts: dict[str, int]) -> dict[str, Any]:
+    """以实际投递方向复核，不拿任务执行结果或另一方向的实收替代当前归属。"""
+    send = folder.name.startswith("send-")
+    ref = task.get("dispatchDelivery") if dispatch else task
+    if not isinstance(ref, dict):
+        ref = task
+    sid = task.get("targetSession" if dispatch or send else "callerSession")
+    sha = str(ref.get("expectedSha256") or "")
+    baseline = ref.get("receiptBaseline") or task.get("receiptBaseline")
+    available = isinstance(baseline, dict) and baseline.get("available") is True
+    proof = agy_sidecar.verified_record_submission(folder, task, saved=saved, dispatch=dispatch)
+    scan = None
+    if available and isinstance(sid, str) and sid and sha:
+        scan = receipt_mod.find_authoritative_matches(
+            "agy", sid, baseline, "", adapters, expected_sha=sha, composer_channel=False,
+        )
+    shared = sha_counts.get(sha, 1)
+    attribution = "insufficient_evidence_unverifiable"
+    if not proof:
+        reason = "sidecar_submission_unproven"
+    elif shared != 1 or not scan or not agy_sidecar.verified_anchor(folder.parent.parent, proof, ref, scan):
+        reason = "sidecar_anchor_unverified_or_contested"
+    elif ref.get("receiptVerified") is True:
+        attribution = "confirmed_delivered"
+        reason = "sidecar_accepted_unique_owned_anchor"
+    elif ref.get("deliveryState") == "submitted_unconfirmed":
+        attribution = "verifiable_delivered_readonly"
+        reason = "sidecar_accepted_unique_uncontested_anchor"
+    else:
+        reason = "sidecar_inconsistent_delivery_state"
+    return {
+        "channelRole": "task_dispatch_to_target" if dispatch else ("one_way_send" if send else "task_wake_to_caller"),
+        "deliveryState": ref.get("deliveryState"),
+        "deliveryAttribution": attribution,
+        "basis": [reason],
+        "evidence": {
+            "channel": adapters.AGY_SIDECAR, "composerChannel": False,
+            "taskSubmitObserved": task.get("submitObserved"), "receiptSubmitObserved": ref.get("submitObserved"),
+            "validSubmitProofFiles": [Path(ref["submitProofFile"]).name] if proof else [],
+            "hasBaseline": available, "hasStoreFingerprint": bool(available and baseline.get("storeFingerprint")),
+            "baselineStoreId": baseline.get("storeId") if available else None,
+            "authoritativeScan": scan, "sharedShaRecordCount": shared, "expectedSha256Prefix": sha[:12],
+        },
+        "canBackSign": False,
+    }
+
+
 def audit_single_record(
     record_id: str,
     *,
@@ -103,7 +166,7 @@ def audit_single_record(
     shared_sha_counts: Optional[dict[str, int]] = None,
 ) -> dict[str, Any]:
     """纯只读归因单条派单或单向记录：严格区分执行结果与消息实收，无充分本方证明与可信基线绝不追认。"""
-    tdir = synapse_home / "dispatches" / record_id
+    tdir = synapse_home.resolve() / "dispatches" / record_id
     td = _load_json(tdir / "task.json")
     rd = _load_json(tdir / "receipt.json")
     retract_claim = (synapse_home / "retract-claims" / f"{record_id}.json").is_file()
@@ -154,7 +217,34 @@ def audit_single_record(
         exec_state = f"execution_unconfirmed:{st or 'unknown'}"
 
     # 2) 判断本条审计对应的投递通道（普通派单/单向为 target，已完成任务的回传为 caller）
-    is_task_wake = (not is_send) and bool(ev in {"stop", "error", "interrupted"}) and isinstance(t.get("lastWakeMessage"), str) and bool(t.get("lastWakeMessage"))
+    is_task_wake = (not is_send and (ev in {"stop", "error", "interrupted"} or t.get("deliveryKind") == "result")
+                    and isinstance(t.get("lastWakeMessage"), str) and bool(t.get("lastWakeMessage")))
+    dd = t.get("dispatchDelivery")
+    sidecar_dispatch = isinstance(dd, dict) and dd.get("via") == adapters.AGY_SIDECAR
+    dispatch_audit = None
+    if sidecar_dispatch:
+        dispatch_audit = _audit_sidecar(tdir, t, r, dispatch=True, sha_counts=shared_sha_counts or {})
+    sidecar_current = adapters.AGY_SIDECAR in (r.get("wakeChannel"), t.get("wakeChannel"))
+    inline = dstate == "returned_inline" or t.get("inlineReturned") is True
+    if inline and dispatch_audit:
+        return {
+            "recordId": record_id, "existsOnDisk": True, "status": st, "executionState": exec_state,
+            "channelRole": "task_inline_to_caller", "deliveryState": dstate,
+            "deliveryAttribution": "returned_inline_no_desktop_wake", "basis": ["returned_inline"],
+            "evidence": {"desktopWake": False}, "dispatchAudit": dispatch_audit,
+            "conversationMessages": conv_msgs, "canBackSign": False,
+        }
+    if not inline and ((sidecar_dispatch and not is_task_wake) or (sidecar_current and dstate != "deferred")):
+        forward = not (is_send or is_task_wake)
+        current = dispatch_audit if forward and dispatch_audit else _audit_sidecar(
+            tdir, t, r, dispatch=forward, sha_counts=shared_sha_counts or {},
+        )
+        return {
+            "recordId": record_id, "existsOnDisk": True, "status": st, "executionState": exec_state,
+            "taskDeliveryState": dstate, "detail": t.get("detail"), "receiptDetail": t.get("receiptDetail"),
+            "conversationMessages": conv_msgs, **current,
+            **({"dispatchAudit": dispatch_audit} if dispatch_audit and not forward else {}),
+        }
     if is_task_wake:
         scan_agent = str(t.get("callerAgent") or "")
         scan_sess = str(t.get("callerSession") or "")
@@ -169,8 +259,9 @@ def audit_single_record(
     baseline = r.get("receiptBaseline") if isinstance(r.get("receiptBaseline"), dict) else t.get("receiptBaseline")
     has_baseline = isinstance(baseline, dict) and bool(baseline.get("available"))
     has_fingerprint = bool(has_baseline and isinstance(baseline.get("storeFingerprint"), dict))
-    channel = r.get("wakeChannel") or t.get("wakeChannel") or t.get("resolvedWakeMode") or ""
-    composer_channel = str(channel).startswith("app")
+    channel = ((dd.get("via") if isinstance(dd, dict) and not is_task_wake else None)
+               or r.get("wakeChannel") or t.get("wakeChannel") or t.get("resolvedWakeMode") or "")
+    composer_channel = channel in ("app", "app_bg_zero_focus", "app_bg_skylight", "app_gentle_flash")
     if scan_agent == "codex":
         # 不遍历历史尝试挑同文证明。旧记录缺少绑定信息时只展示目标侧扫描结果。
         path, attempt = receipt_mod.codex_proof_binding(tdir, t, r)
@@ -179,7 +270,13 @@ def audit_single_record(
         if not channel and proof:
             composer_channel = True
     else:
-        proofs = _inspect_submit_proofs(tdir, expected_sha)
+        proofs = _inspect_submit_proofs(tdir, expected_sha) if composer_channel or not channel else []
+        if any(src.get(k) for src in (t, r) for k in ("submitProofFile", "lastInFlightAttemptId")):
+            path, attempt = receipt_mod.codex_proof_binding(tdir, t, r)
+            proofs = [p for p in proofs if path and attempt
+                      and p["file"] == Path(path).name == f"submit-proof-{attempt}.json"]
+        elif len(proofs) != 1:
+            proofs = []
     has_valid_proof_file = any(p.get("valid") is True for p in proofs)
     t_sub = t.get("submitObserved")
     r_sub = r.get("submitObserved")
@@ -234,7 +331,10 @@ def audit_single_record(
     elif st == "interrupted" and not is_task_wake:
         attribution = "interrupted_no_wake_delivery"
         basis.append("任务在执行阶段被用户中断（user_interrupted），未产生完成回传")
-    elif t.get("receiptVerified") is True and dstate == "delivered_verified":
+    elif (t.get("receiptVerified") is True and dstate == "delivered_verified" and own_submit_proven
+          and not codex_conflict and has_fingerprint and auth_scan and auth_scan.get("available") is True
+          and auth_scan.get("count") == 1 and auth_scan.get("anchors") == [t.get("receiptAnchor")]
+          and sha_duplicate_records == 1):
         attribution = "confirmed_delivered"
         basis.append(f"磁盘已核实 delivered_verified，权威锚点={t.get('receiptAnchor')}，matchMode={t.get('receiptMatchMode')}")
     elif dstate == "deferred" and not has_baseline:
@@ -255,6 +355,8 @@ def audit_single_record(
             basis.append("残文状态与权威扫描结果存在冲突，按保守口径拒认")
     elif (
         own_submit_proven
+        and dstate != "delivered_verified"
+        and has_fingerprint
         and not codex_conflict
         and auth_scan
         and auth_scan.get("available") is True
@@ -317,6 +419,7 @@ def audit_single_record(
             "expectedSha256Prefix": expected_sha[:12] if expected_sha else "",
         },
         "conversationMessages": conv_msgs,
+        **({"dispatchAudit": dispatch_audit} if dispatch_audit else {}),
         "canBackSign": False,
     }
 
@@ -388,7 +491,9 @@ def audit_records(
             shared_sha_counts=sha_counts,
         )
         attr = item["deliveryAttribution"]
-        if only_unconfirmed and attr in {"confirmed_delivered", "returned_inline_no_desktop_wake", "cancelled_no_delivery"}:
+        unresolved_dispatch = item.get("dispatchAudit", {}).get("deliveryAttribution") == "insufficient_evidence_unverifiable"
+        if (only_unconfirmed and not unresolved_dispatch
+                and attr in {"confirmed_delivered", "returned_inline_no_desktop_wake", "cancelled_no_delivery"}):
             continue
         counts[attr] = counts.get(attr, 0) + 1
         records.append(item)

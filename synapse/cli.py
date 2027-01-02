@@ -36,6 +36,59 @@ def _normalize_cmd_tokens(tokens: list[str] | None) -> list[str] | None:
     return tokens
 
 
+def _manage_agy_sidecar(args: argparse.Namespace) -> dict[str, Any]:
+    from . import agy_sidecar, agy_sidecar_config
+
+    action = args.operation
+    if ((args.if_id is not None and action not in ("enable", "unregister"))
+            or (args.session is not None and action not in ("register", "status"))
+            or (args.all_sessions and action != "enable")
+            or (args.as_user and action not in ("enable", "register"))):
+        raise ValueError("unexpected_sidecar_options")
+    if action in ("register", "enable"):
+        # 旧版单会话命令和缺参数的请求都不能升级为所有会话授权。
+        if not args.as_user or not (args.all_sessions if action == "enable" else args.session):
+            raise ValueError("sidecar_explicit_as_user_consent_required")
+        if not agy_sidecar.route_allowed():
+            raise ValueError("sidecar_app_route_required")
+        if action == "enable":
+            state = agy_sidecar_config.enable_all(expected_id=args.if_id)
+        else:
+            if not agy_sidecar.existing_session(args.session):
+                raise ValueError("sidecar_session_unavailable")
+            state = agy_sidecar_config.register(args.session)
+    elif action == "unregister":
+        state = agy_sidecar_config.unregister(expected_id=args.if_id)
+    else:
+        state = agy_sidecar_config.status()
+
+    def describe(current: dict[str, Any]) -> dict[str, Any]:
+        return dict(current, ready=False, targetVerified=False, appRoute=agy_sidecar.route_allowed(),
+                    asUser=bool(current.get("scope") == "all" or current.get("sessionId")))
+
+    # 宿主异步加载新清单。只等待本次启用，不重写配置、不启动宿主或发送消息。
+    deadline = time.monotonic() + (3.0 if action == "enable" else 0)
+    while True:
+        out = describe(state)
+        if not state["ok"] or not state["enabled"]:
+            return out
+        if not out["appRoute"]:
+            return dict(out, reason="route_disabled")
+        sid = args.session if args.session is not None else state["sessionId"]
+        if state.get("scope") != "all" and sid != state["sessionId"]:
+            return dict(out, reason="sidecar_session_mismatch")
+        if (sid or args.session is not None) and not agy_sidecar.existing_session(sid):
+            return dict(out, reason="session_unavailable")
+        probe = agy_sidecar.status(sid)
+        if agy_sidecar_config.status() != state:
+            return dict(out, ok=False, reason="registration_changed")
+        if not agy_sidecar.route_allowed():
+            return dict(out, appRoute=False, reason="route_disabled")
+        if probe["ready"] or probe["reason"] != "unavailable" or time.monotonic() >= deadline:
+            return dict(out, **probe, targetVerified=bool(sid and probe["ready"]))
+        time.sleep(0.15)
+
+
 def main(argv: list[str] | None = None) -> Any:
     raw = list(sys.argv[1:] if argv is None else argv)
 
@@ -206,6 +259,12 @@ def main(argv: list[str] | None = None) -> Any:
     p_cfg = sub.add_parser("config", help="查看或自定义各 Agent 的本机交互/回传方式（app/cli/acp/notify）与目标窗口 App")
     cfg_sub = p_cfg.add_subparsers(dest="cfg_action", required=True)
     cfg_sub.add_parser("show", help="查看当前配置")
+    p_sidecar = cfg_sub.add_parser("agy-sidecar", allow_abbrev=False, help="管理 Antigravity App 托管的后台投递（默认关闭）")
+    p_sidecar.add_argument("operation", choices=("status", "enable", "register", "unregister"))
+    p_sidecar.add_argument("--session", help="查询指定会话就绪状态，或登记旧版单会话授权")
+    p_sidecar.add_argument("--all-sessions", action="store_true", help="允许向当前和今后可核验的主会话逐条定向投递")
+    p_sidecar.add_argument("--as-user", action="store_true", help="确认以你的身份投递，可能消耗账号额度")
+    p_sidecar.add_argument("--if-id", help="仅在登记标识与预览一致时重新启用或撤销")
     p_set = cfg_sub.add_parser("set", help="一站式配置单个或全部 Agent 的本机使用方式（无界面首选）")
     p_set.add_argument("--agent", required=True, help=" | ".join(_CONFIG_TARGETS))
     p_set.add_argument("--mode", default=None, choices=cfg_mod.CANONICAL_MODES, help="app | tui | cli | acp | notify | auto")
@@ -445,6 +504,8 @@ def main(argv: list[str] | None = None) -> Any:
             "runtime": runtime_info.inspect_runtime_health(include_gui=True),
         }
     if args.action == "config":
+        if args.cfg_action == "agy-sidecar":
+            return _manage_agy_sidecar(args)
         if args.cfg_action == "show":
             return cfg_mod.load_config()
         if args.cfg_action == "set":

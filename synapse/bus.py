@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import acp_client, adapters, bound_session, config as cfg_mod, conversations as conv_mod, protocol, receipt as receipt_mod, summary as summary_mod
+from . import acp_client, adapters, agy_sidecar, bound_session, config as cfg_mod, conversations as conv_mod, protocol, receipt as receipt_mod, summary as summary_mod
 
 FINAL_STATUSES = {
     "sending", "unknown", "queued", "woken", "notified", "not_queued", "done", "error", "route_blocked",
@@ -72,6 +72,13 @@ def _extract_switch_audit(receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(receipt, dict):
         return {}
     return {k: receipt[k] for k in _SWITCH_AUDIT_KEYS if receipt.get(k) is not None}
+
+
+def _sidecar_evidence(channel: str, source: dict[str, Any]) -> dict[str, Any]:
+    # 回传会重用任务顶层的证明与基线，派单和单向恢复时需独立保留本次快照。
+    if channel != adapters.AGY_SIDECAR:
+        return {}
+    return {key: source.get(key) for key in ("submitProofFile", "lastInFlightAttemptId", "receiptBaseline")}
 
 
 def _is_unsubmitted_residue_receipt(receipt: Optional[dict[str, Any]]) -> bool:
@@ -2980,7 +2987,20 @@ def _converge_crashed_inflight_locked(
     stage = str(inf.get("stage") or rec.get("crashedInFlightStage") or "write_in_flight")
     explicit_submit_obs = (inf.get("submitObserved") is True) or (stage == "submit_observed") or (rec.get("submitObserved") is True)
     native_proof_audit: dict[str, Any] = {}
-    if not explicit_submit_obs:
+    if wake_ch == adapters.AGY_SIDECAR:
+        if inf:
+            explicit_submit_obs = agy_sidecar.verified_inflight_submission(tdir, rec)
+        else:
+            saved = None
+            if is_send:
+                try:
+                    saved = json.loads((tdir / "receipt.json").read_bytes())
+                except (OSError, ValueError):
+                    pass
+            explicit_submit_obs = bool(agy_sidecar.verified_record_submission(
+                tdir, rec, saved=saved, dispatch=is_prepared,
+            ))
+    if not explicit_submit_obs and wake_ch != adapters.AGY_SIDECAR:
         proof_ok, proof_obj = _resolve_native_submit_proof_for_record(
             rec,
             attempt_id=str(inf.get("attemptId") or rec.get("lastInFlightAttemptId") or "") or None,
@@ -3022,7 +3042,8 @@ def _converge_crashed_inflight_locked(
         and target_agent
         and target_session
         and (explicit_submit_obs or (
-            not (target_agent == "codex" and composer_ch) and (bool(inf) or rec.get("submitObserved") is not False)
+            wake_ch != adapters.AGY_SIDECAR and not (target_agent == "codex" and composer_ch)
+            and (bool(inf) or rec.get("submitObserved") is not False)
         ))
     )
     ver: Optional[dict[str, Any]] = None
@@ -3085,6 +3106,7 @@ def _converge_crashed_inflight_locked(
                 "composerChannel": composer_ch,
                 "recoveredFromCrash": True,
                 "at": now,
+                **_sidecar_evidence(wake_ch, rec),
                 **native_proof_audit,
             }
             rec["waitEndedAt"] = rec.get("waitEndedAt") or now_f
@@ -3170,6 +3192,7 @@ def _converge_crashed_inflight_locked(
             "submitObserved": True,
             "wakeChannel": wake_ch,
             "autoResendAllowed": False,
+            **_sidecar_evidence(wake_ch, rec),
             **adapters.readback_failure_fields(rec),
         }
         _save_one_way_receipt(desc_rec, "", rec_receipt)
@@ -3206,7 +3229,8 @@ def _converge_crashed_inflight_locked(
     if v_det in {"late_duplicate_detected", "duplicate_receipt_detected", "ambiguous_concurrent_or_serial_receipt"}:
         unconf_detail = v_det
     elif v_det == "unproven_submit_cannot_claim_external_match" or (
-        not can_verify and (rec.get("submitObserved") is False or (target_agent == "codex" and not explicit_submit_obs))
+        not can_verify and (rec.get("submitObserved") is False or
+                            ((target_agent == "codex" or wake_ch == adapters.AGY_SIDECAR) and not explicit_submit_obs))
     ):
         unconf_detail = "unproven_submit_cannot_claim_external_match"
     else:
@@ -3273,6 +3297,7 @@ def _converge_crashed_inflight_locked(
                 "expectedSha256": expected_sha,
                 "submitObserved": persisted_submit_obs,
                 "wakeChannel": wake_ch,
+                **_sidecar_evidence(wake_ch, rec),
                 **adapters.readback_failure_fields(rec),
             },
         )
@@ -3428,6 +3453,7 @@ def _poll_delivery_wait_step_under_attempt_lock(record_id: str, tdir: Path) -> d
             desc: dict[str, Any] = {
                 "task": send_handle,
                 "_recordId": record_id,
+                "_fromDesktopWait": True,
                 "callerAgent": pending["targetAgent"],
                 "callerSession": pending["targetSession"],
                 "targetAgent": pending["targetAgent"],
@@ -3583,6 +3609,7 @@ def _poll_delivery_wait_step_under_attempt_lock(record_id: str, tdir: Path) -> d
                     "recoveredFromWait": True,
                     "waitAttempts": rec.get("waitAttempts"),
                     "at": int(done_ts),
+                    **_sidecar_evidence(ch, receipt),
                     **_extract_switch_audit(receipt),
                 }
                 rec["waitEndedAt"] = round(done_ts, 3)
@@ -4602,6 +4629,7 @@ def send_message(
                                         "expectedSha256": receipt.get("expectedSha256"),
                                         "composerChannel": ch.startswith("app"),
                                         "at": int(time.time()),
+                                        **_sidecar_evidence(ch, receipt),
                                     }
                                     save_task(
                                         trec_post,
@@ -5465,6 +5493,7 @@ def _maybe_record_prepared_dispatch_delivery(
                     "expectedSha256": receipt.get("expectedSha256"),
                     "composerChannel": ch.startswith("app"),
                     "at": int(time.time()),
+                    **_sidecar_evidence(ch, receipt),
                     **_extract_switch_audit(receipt),
                 }
                 trec["updatedAt"] = int(time.time())
@@ -5579,9 +5608,12 @@ def _recheck_one_way(key: str, *, caller_check: Optional[tuple[str, str]] = None
             raise ValueError("invalid_receipt")
         proof_file, proof_attempt = receipt_mod.codex_proof_binding(directory, trec_pre or {}, saved)
         is_codex_app = saved.get("agent") == "codex" and str(saved.get("wakeChannel") or "app").startswith("app")
-        if is_codex_app and saved.get("submitObserved") is not True:
+        is_sidecar = adapters.AGY_SIDECAR in (saved.get("wakeChannel"), (trec_pre or {}).get("wakeChannel"))
+        if is_sidecar and not agy_sidecar.verified_record_submission(directory, trec_pre or {}, saved=saved):
             saved["submitObserved"] = False
-        if saved.get("submitObserved") is False:
+        if (is_codex_app or is_sidecar) and saved.get("submitObserved") is not True:
+            saved["submitObserved"] = False
+        if saved.get("submitObserved") is False and not is_sidecar:
             # 超时、写中止或答复丢失时，仅当存在本方原生原子落盘且校验通过的提交归属证明（attemptId + SHA-256 + 有效提交 detail）
             # 才升级 submitObserved=True 并进入只读权威实收核验；无本方提交证明绝不按裸同文认领外部事件。
             if is_codex_app:
@@ -5946,7 +5978,10 @@ def _recheck_wake(task: dict[str, Any], message: Optional[str]) -> dict[str, Any
         if (task.get("callerAgent") == "codex" and task.get("submitObserved") is not True
                 and str(task.get("wakeChannel") or "app").startswith("app")):
             task["submitObserved"] = False
-        if task.get("submitObserved") is False:
+        sidecar = task.get("wakeChannel") == adapters.AGY_SIDECAR
+        if sidecar and not agy_sidecar.verified_record_submission(dispatches_root() / task["task"], task):
+            task["submitObserved"] = False
+        if task.get("submitObserved") is False and not sidecar:
             proof_ok_rw, proof_obj_rw = _resolve_native_submit_proof_for_record(
                 task,
                 expected_sha=protocol.digest(receipt_mod.normalize_message_body(task["lastWakeMessage"])),
@@ -6191,6 +6226,8 @@ def _settle_inline_observation_locked(
         return
     if obs.kind == "stop":
         reply_sha = protocol.digest(obs.text)
+        if obs.callback_sha256:
+            rec["callbackSha256"] = obs.callback_sha256
         save_task(
             rec,
             "done",
@@ -6306,6 +6343,8 @@ def _maybe_recover_superseded_agy_error_locked(
         reply_sha = rc["replySha256"]
         if not isinstance(reply_sha, str) or protocol.digest(reply_text) != reply_sha:
             return None
+        if rc.get("callbackSha256"):
+            rec["callbackSha256"] = rc["callbackSha256"]
         if _is_inline_claimed_task(rec) or rec.get("returnVia") == "inline":
             save_task(
                 rec,
@@ -7532,6 +7571,8 @@ def watch(key: str, settle_map: Optional[dict[str, float]] = None) -> None:
                 save_task(rec, rec["status"])
                 _record_barrier_member_and_maybe_wake(rec, member_status="error")
                 return
+            if obs.callback_sha256:
+                rec["callbackSha256"] = obs.callback_sha256
             rec.update(
                 event=obs.kind,
                 replySequence=obs.sequence,
@@ -8302,6 +8343,13 @@ def _converge_unconfirmed_delivery_locked(
     now = int(time.time())
     prev_count = int(task.get("recoveryCount") or 0)
     inf = task.get("inFlightAttempt")
+    if isinstance(inf, dict) and inf.get("wakeChannel") == adapters.AGY_SIDECAR:
+        task["wakeChannel"] = adapters.AGY_SIDECAR
+        task["submitObserved"] = agy_sidecar.verified_inflight_submission(
+            dispatches_root() / task["task"], task, result=True,
+        )
+        task["submitProofFile"] = inf.get("submitProofFile")
+        task["lastInFlightAttemptId"] = inf.get("attemptId")
     if (isinstance(inf, dict) and task.get("callerAgent") == "codex" and task.get("lastWakeMessage")
             and str(inf.get("wakeChannel") or "app").startswith("app")):
         # 结果回传和派单共用任务目录，只能沿用本次回传的尝试。
@@ -8354,7 +8402,10 @@ def _converge_unconfirmed_delivery_locked(
     if (task.get("callerAgent") == "codex" and task.get("submitObserved") is not True and msg and baseline
             and str(task.get("wakeChannel") or "app").startswith("app")):
         task["submitObserved"] = False
-    if task.get("submitObserved") is False and isinstance(baseline, dict) and isinstance(msg, str) and msg:
+    sidecar = task.get("wakeChannel") == adapters.AGY_SIDECAR
+    if sidecar and not agy_sidecar.verified_record_submission(dispatches_root() / task["task"], task):
+        task["submitObserved"] = False
+    if not sidecar and task.get("submitObserved") is False and isinstance(baseline, dict) and isinstance(msg, str) and msg:
         proof_ok_cu, proof_obj_cu = _resolve_native_submit_proof_for_record(
             task,
             expected_sha=protocol.digest(receipt_mod.normalize_message_body(msg)),

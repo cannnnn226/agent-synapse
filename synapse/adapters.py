@@ -23,6 +23,7 @@ from . import opencode_watch
 from .protocol import Observation, digest
 
 _DELIVERY_HOOKS_TLS = threading.local()
+AGY_SIDECAR = "antigravity_sidecar"
 _PERSIST_RECORD_ID_RE = re.compile(r"^(?:[a-f0-9]{32}|send-[a-f0-9]{12})$")
 _UNSUBMITTED_RESIDUE_DETAILS = {
     "chunk_overwrite_detected",
@@ -654,6 +655,63 @@ def classify_agy_event(row: dict[str, Any]) -> dict[str, Any]:
     return {"kind": "other", "step": step, "isProgress": False, "isError": False}
 
 
+_AGY_MESSAGE_HEADER = re.compile(
+    r"(?:The following is a <SYSTEM_MESSAGE>[^\r\n]*\s+)?"
+    r"(?:<SYSTEM_MESSAGE>\s+)?"
+    r"\[Message\] (?:timestamp=\S+ )?sender=(\S+) priority=(\S+) content="
+)
+_AGY_TASK_FINISH = re.compile(
+    r'Task id "([^"]+)" (?:was )?(?:finished|completed|failed|cancelled|canceled|killed|terminated)\b',
+    re.I,
+)
+_AGY_RESTART_NOTICE = re.compile(
+    r"\[Notice\] All your (?:subagents and )?background tasks have been stopped due to server restart\."
+)
+
+
+def _agy_system_callback(row: dict[str, Any], known: set[str]) -> Optional[tuple[str, str]]:
+    """只认本轮派生的任务回调和宿主重启通知。正文中引用的任务、发件人不能改变其他任务的状态。"""
+    if row.get("source") not in (None, "SYSTEM") or row.get("status") not in (None, "DONE"):
+        return None
+    content = str(row.get("content") or "").strip()
+    header = _AGY_MESSAGE_HEADER.match(content)
+    if header:
+        sender, priority = header.groups()
+        payload = content[header.end():]
+        if sender == "system":
+            if priority in {"MESSAGE_PRIORITY_LOW", "MESSAGE_PRIORITY_NORMAL"} and _AGY_RESTART_NOTICE.match(payload):
+                return "restart", ""
+            return None
+        if sender not in known:
+            return None
+        if AGYTargetAdapter._STILL_RUNNING_RE.match(payload):
+            return "progress", sender
+        # 子任务、计时器可直接返回任意正文。只结算信封上的一个发送者。
+        return "finish", sender
+
+    # 旧转录没有信封，只接受从首字符开始的、带有本轮确切任务 ID 的完成记录。
+    finish = _AGY_TASK_FINISH.match(content)
+    if finish and finish.group(1) in known:
+        return "finish", finish.group(1)
+    return None
+
+
+def _agy_killed_subagents(args: dict[str, Any], output: str) -> set[str]:
+    """跨轮终止子任务时，只有明确指定 ID 且全部成功的回执足以识别迟到消息。"""
+    ids = args.get("ConversationIds")
+    if args.get("Action") != "kill" or not isinstance(ids, list) or not ids:
+        return set()
+    if not all(isinstance(item, str) and item for item in ids):
+        return set()
+    killed = re.match(
+        r"(?:(?:Created At|Completed At):[^\n]*\n)*Successfully killed (\d+) subagent\(s\) and their descendants\.",
+        output,
+    )
+    if killed and killed.group(1) == str(len(ids)) and len(set(ids)) == len(ids):
+        return set(ids)
+    return set()
+
+
 def _analyze_agy_turn(
     rows: list[dict[str, Any]],
     *,
@@ -665,7 +723,7 @@ def _analyze_agy_turn(
     transient_grace_seconds: Optional[float] = None,
     transient_max_window_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
-    """纯只读分析单个 AGY 锚点轮次（绝不跨越新 USER_INPUT），输出供 observe() 与 recheck_agy_error_settlement() 共用。"""
+    """只读分析单个 AGY 轮次。观察、终答复查与错误恢复共享同一条请求边界。"""
     found_anchor = False
     anchor_error: Optional[str] = None
     saw_activity = False
@@ -673,8 +731,13 @@ def _analyze_agy_turn(
     final_step: Optional[int] = None
     final_text = ""
     canceled_step: Optional[int] = None
-    crossed_user_input_step: Optional[int] = None
+    boundary_step: Optional[int] = None
+    boundary_reason: Optional[str] = None
 
+    # 状态查询或取消可能先完成，系统回调后到。已知 ID 只在本轮有效。
+    known_bg_tasks: set[str] = set()
+    # 控制台只读核验请求和终答之间的系统回调，归属判断统一留在监听器。
+    callbacks: list[tuple[int, str]] = []
     pending_bg_tasks: set[str] = set()
     pending_bg_steps: set[int] = set()
     pending_tool_calls: list[dict[str, Any]] = []
@@ -793,8 +856,31 @@ def _analyze_agy_turn(
         content = str(row.get("content") or "")
 
         if rtype == "USER_INPUT" and source == "USER_EXPLICIT":
-            crossed_user_input_step = step
+            boundary_step, boundary_reason = step, "crossed_new_user_input"
             break
+        if rtype == "SYSTEM_MESSAGE":
+            callback = _agy_system_callback(row, known_bg_tasks)
+            if callback is None:
+                # 独立请求也会经 SYSTEM_MESSAGE 到达。必须在清空原终答、错误或任务之前截断。
+                boundary_step, boundary_reason = step, "unrelated_system_message"
+                break
+            callbacks.append((step, digest(content)))
+            event, sender = callback
+            if event == "restart":
+                if not pending_bg_tasks and not pending_bg_steps:
+                    continue
+                pending_bg_tasks.clear()
+                pending_bg_steps.clear()
+                conditional_timers.clear()
+            elif sender not in pending_bg_tasks:
+                continue
+            elif event == "finish":
+                pending_bg_tasks.discard(sender)
+                conditional_timers.pop(sender, None)
+                for timer_id, cond in list(conditional_timers.items()):
+                    if cond.lower() == "any" or cond == sender:
+                        pending_bg_tasks.discard(timer_id)
+                        conditional_timers.pop(timer_id, None)
 
         saw_activity = True
         if step > last_step:
@@ -813,6 +899,7 @@ def _analyze_agy_turn(
                 m_bg = AGYTargetAdapter._BG_TASK_START_RE.search(content)
                 if m_bg:
                     tid = m_bg.group(1)
+                    known_bg_tasks.add(tid)
                     pending_bg_tasks.add(tid)
                     if matched_name == "schedule":
                         cond = str(matched_args.get("TimerCondition") or "").strip()
@@ -825,7 +912,12 @@ def _analyze_agy_turn(
                 if matched_call is None or matched_name == "invoke_subagent":
                     m_sub = AGYTargetAdapter._SUBAGENT_CREATE_RE.match(content)
                     if m_sub:
+                        known_bg_tasks.add(m_sub.group(1))
                         pending_bg_tasks.add(m_sub.group(1))
+                if matched_name == "manage_subagents" and status == "DONE" and not row.get("error"):
+                    killed = _agy_killed_subagents(matched_args, content)
+                    known_bg_tasks.update(killed)
+                    pending_bg_tasks.difference_update(killed)
                 for tid in AGYTargetAdapter._BG_TASK_CANCELLED_RE.findall(content):
                     pending_bg_tasks.discard(tid)
                     conditional_timers.pop(tid, None)
@@ -843,37 +935,12 @@ def _analyze_agy_turn(
                 pending_bg_steps.add(step)
             else:
                 pending_bg_steps.discard(step)
-        elif rtype == "CHECKPOINT":
+        elif rtype in {"CHECKPOINT", "SYSTEM_MESSAGE"}:
             final_step = None
             final_text = ""
             _clear_active_error()
             canceled_step = None
             non_error_progress_steps.append(step)
-        elif rtype == "SYSTEM_MESSAGE":
-            final_step = None
-            final_text = ""
-            _clear_active_error()
-            canceled_step = None
-            non_error_progress_steps.append(step)
-            if "stopped due to server restart" in content:
-                pending_bg_tasks.clear()
-                pending_bg_steps.clear()
-                conditional_timers.clear()
-            finished_ids = set(AGYTargetAdapter._BG_TASK_FINISH_RE.findall(content))
-            for tid in finished_ids:
-                pending_bg_tasks.discard(tid)
-                conditional_timers.pop(tid, None)
-            if not AGYTargetAdapter._STILL_RUNNING_RE.search(content):
-                senders = set(AGYTargetAdapter._SYS_SENDER_RE.findall(content))
-                for sender in senders:
-                    if sender in pending_bg_tasks:
-                        pending_bg_tasks.discard(sender)
-                        conditional_timers.pop(sender, None)
-                matched_triggers = senders | finished_ids
-                for timer_id, cond in list(conditional_timers.items()):
-                    if cond.lower() == "any" or cond in matched_triggers:
-                        pending_bg_tasks.discard(timer_id)
-                        conditional_timers.pop(timer_id, None)
         elif rtype == "ERROR_MESSAGE":
             _record_error_row(step, row, companion_empty_ok=True)
         elif (rtype, source) == ("PLANNER_RESPONSE", "MODEL"):
@@ -950,6 +1017,7 @@ def _analyze_agy_turn(
             transient_grace_remaining = 0.0
 
     has_pending_bg = bool(pending_bg_tasks or pending_bg_steps)
+    proof = "".join(f"{step}:{sha}\n" for step, sha in callbacks if final_step and step < final_step)
     return {
         "foundAnchor": found_anchor,
         "anchorError": anchor_error,
@@ -957,8 +1025,11 @@ def _analyze_agy_turn(
         "lastStep": last_step,
         "finalStep": final_step,
         "finalText": final_text,
+        "callbackSha256": digest(proof) if proof else "",
         "canceledStep": canceled_step,
-        "crossedUserInputStep": crossed_user_input_step,
+        "boundaryStep": boundary_step,
+        "boundaryReason": boundary_reason,
+        "crossedUserInputStep": boundary_step if boundary_reason == "crossed_new_user_input" else None,
         "hasPendingBackground": has_pending_bg,
         "pendingBgTasks": sorted(pending_bg_tasks),
         "pendingBgSteps": sorted(pending_bg_steps),
@@ -1216,13 +1287,12 @@ def summarize_agy_turn(
         state = "interrupted"
         reason = "turn_canceled"
         terminal = True
-    elif analysis["crossedUserInputStep"] is not None:
+    elif analysis["boundaryStep"] is not None:
+        reason = analysis["boundaryReason"]
         if analysis["errorStep"] is not None and not analysis["errorIsTransient"] and not analysis["hasPendingBackground"]:
             state = "error"
-            reason = "crossed_new_user_input"
         else:
             state = "interrupted"
-            reason = "crossed_new_user_input"
         terminal = True
     elif analysis["hasPendingBackground"]:
         state = "working"
@@ -1269,10 +1339,10 @@ def recheck_agy_error_settlement(
     now: Optional[float] = None,
 ) -> dict[str, Any]:
     """
-    严格在 binding['anchor'] 之后且绝不跨越新 USER_INPUT（或取消）的范围内只读核验已落盘 error 终态：
+    严格在 binding['anchor'] 之后且绝不跨越新请求（或取消）的范围内只读核验已落盘 error 终态：
     - 同锚点后续出现非错误进展或合法终答时，返回 superseded=True 与 state="working" / "stop"（附校验通过的 replyText/replySequence/replySha256）；
     - 无后续进展的真实失败保持 superseded=False, state="error", terminalConfirmed=True；
-    - 遇取消、新 USER_INPUT 截断、路径/锚点/内容篡改、转录缺失时严格拦停并给出明确原因，纯只读零落盘。
+    - 遇取消、新请求截断、路径/锚点/内容篡改、转录缺失时严格拦停并给出明确原因，纯只读零落盘。
     """
     def _result(
         *,
@@ -1283,6 +1353,7 @@ def recheck_agy_error_settlement(
         reply_text: Optional[str] = None,
         reply_seq: Optional[int] = None,
         reply_sha: Optional[str] = None,
+        callback_sha: str = "",
         last_seq: Optional[int] = None,
         transient_count: int = 0,
         anchor_val: Optional[int] = None,
@@ -1301,6 +1372,7 @@ def recheck_agy_error_settlement(
             "replyText": reply_text,
             "replySequence": reply_seq,
             "replySha256": reply_sha,
+            **({"callbackSha256": callback_sha} if callback_sha else {}),
             "lastSequence": last_seq,
             "transientErrorCount": transient_count,
             "terminalConfirmed": terminal_confirmed,
@@ -1405,8 +1477,9 @@ def recheck_agy_error_settlement(
 
     last_step: int = analysis["lastStep"]
     transient_count: int = analysis["totalTransientErrors"]
-    crossed_step: Optional[int] = analysis["crossedUserInputStep"]
-    crossed_flag = crossed_step is not None
+    crossed_step: Optional[int] = analysis["boundaryStep"]
+    user_step: Optional[int] = analysis["crossedUserInputStep"]
+    crossed_flag = user_step is not None
     pending_bg_count = len(analysis["pendingBgTasks"]) + len(analysis["pendingBgSteps"])
     err_step: Optional[int] = analysis["errorStep"]
     err_detail: Optional[str] = analysis["errorDetail"] or None
@@ -1416,19 +1489,19 @@ def recheck_agy_error_settlement(
         any(s > eff_settled for s in progress_steps) if eff_settled is not None else bool(progress_steps)
     )
 
-    # 若新 USER_INPUT 出现在 settled_sequence 之前或同位，说明该 settled_sequence 已越界，严禁继续放行
+    # 新请求在已结算步号之前或同位，说明该步号已越界。
     if eff_settled is not None and crossed_step is not None and crossed_step <= eff_settled:
         return _result(
             superseded=False,
             state="unverifiable",
-            reason="crossed_new_user_input",
+            reason=analysis["boundaryReason"],
             terminal_confirmed=True,
             last_seq=last_step,
             transient_count=transient_count,
             anchor_val=anchor,
             settled_val=eff_settled,
-            crossed_user_input=True,
-            next_user_seq=crossed_step,
+            crossed_user_input=crossed_flag,
+            next_user_seq=user_step,
             pending_bg_count=pending_bg_count,
             latest_err_seq=err_step,
             latest_err_detail=err_detail,
@@ -1451,12 +1524,13 @@ def recheck_agy_error_settlement(
             reply_text=final_text,
             reply_seq=final_step,
             reply_sha=digest(final_text),
+            callback_sha=analysis["callbackSha256"],
             last_seq=last_step,
             transient_count=transient_count,
             anchor_val=anchor,
             settled_val=eff_settled,
             crossed_user_input=crossed_flag,
-            next_user_seq=crossed_step,
+            next_user_seq=user_step,
             pending_bg_count=0,
             latest_err_seq=None,
             latest_err_detail=None,
@@ -1475,27 +1549,27 @@ def recheck_agy_error_settlement(
             anchor_val=anchor,
             settled_val=eff_settled,
             crossed_user_input=crossed_flag,
-            next_user_seq=crossed_step,
+            next_user_seq=user_step,
             pending_bg_count=pending_bg_count,
             latest_err_seq=err_step,
             latest_err_detail=err_detail,
             latest_err_transient=err_transient,
         )
 
-    # 3. 尚未产出合法终答即遇新 USER_INPUT 截断 -> 严格拦停，绝不越界偷取下一轮回复
+    # 3. 尚未产出合法终答即遇新请求，禁止取走下一轮回复。
     if crossed_step is not None:
         if err_step is not None and not had_progress_after_settled and not analysis["hasPendingBackground"]:
             return _result(
                 superseded=False,
                 state="error",
-                reason="crossed_new_user_input",
+                reason=analysis["boundaryReason"],
                 terminal_confirmed=True,
                 last_seq=last_step,
                 transient_count=transient_count,
                 anchor_val=anchor,
                 settled_val=eff_settled,
-                crossed_user_input=True,
-                next_user_seq=crossed_step,
+                crossed_user_input=crossed_flag,
+                next_user_seq=user_step,
                 pending_bg_count=pending_bg_count,
                 latest_err_seq=err_step,
                 latest_err_detail=err_detail,
@@ -1504,14 +1578,14 @@ def recheck_agy_error_settlement(
         return _result(
             superseded=False,
             state="unverifiable",
-            reason="crossed_new_user_input",
+            reason=analysis["boundaryReason"],
             terminal_confirmed=True,
             last_seq=last_step,
             transient_count=transient_count,
             anchor_val=anchor,
             settled_val=eff_settled,
-            crossed_user_input=True,
-            next_user_seq=crossed_step,
+            crossed_user_input=crossed_flag,
+            next_user_seq=user_step,
             pending_bg_count=pending_bg_count,
             latest_err_seq=err_step,
             latest_err_detail=err_detail,
@@ -1666,11 +1740,6 @@ class AGYTargetAdapter(TargetAdapter):
         r"^Task:\s*([^\s]+)\s*$.*?^Status:\s*(DONE|KILLED|CANCELLED|CANCELED|FAILED|ERROR|STOPPED)\b",
         re.M | re.S,
     )
-    _BG_TASK_FINISH_RE = re.compile(
-        r'Task id "([^"]+)" (?:finished|completed|failed|cancelled|canceled|killed|terminated)\b',
-        re.I,
-    )
-    _SYS_SENDER_RE = re.compile(r"\[Message\][^\n]*?\bsender=([^\s]+)")
     _STILL_RUNNING_RE = re.compile(r"\b(?:background command is still running|still running after)\b", re.I)
 
     classify_event = staticmethod(classify_agy_event)
@@ -1734,6 +1803,25 @@ class AGYTargetAdapter(TargetAdapter):
         after = task["baseline"]["step"]
         marker = task["marker"].strip()
         expected = task["sha256"]
+        delivery = task.get("dispatchDelivery")
+        if isinstance(delivery, dict) and delivery.get("via") == AGY_SIDECAR:
+            from . import agy_sidecar
+            home = cfg_mod.home_root()
+            folder = home / "dispatches" / task["task"]
+            proof = agy_sidecar.verified_record_submission(folder, task, dispatch=True)
+            if not proof or delivery.get("receiptVerified") is not True or delivery.get("deliveryState") != "delivered_verified":
+                raise ValueError("sidecar_dispatch_unproven")
+            # 保留 prepare 之后、真正写入之前的外部同标记重复检测。存储指纹仍取写前快照。
+            baseline = delivery["receiptBaseline"]
+            scan = receipt_mod.find_authoritative_matches(
+                "agy", task["targetSession"], {**baseline, "baseline": {**baseline["baseline"], "step": after}},
+                "", sys.modules[__name__],
+                expected_sha=expected, composer_channel=False,
+            )
+            if (not agy_sidecar.verified_anchor(home, proof, delivery, scan)
+                    or delivery["receiptAnchor"] <= after or marker != f"[synapse:{task['task']}]"):
+                raise ValueError("sidecar_dispatch_anchor_unverified")
+            return {"anchor": delivery["receiptAnchor"], "transcript": str(path)}
         matches: list[int] = []
         for row in self._read_rows(path):
             step = row.get("step_index")
@@ -1805,13 +1893,16 @@ class AGYTargetAdapter(TargetAdapter):
         if not analysis["foundAnchor"] or analysis["anchorError"]:
             return Observation("interrupted", anchor)
         if analysis["finalStep"] is not None and not analysis["hasPendingBackground"]:
-            return Observation("stop", analysis["finalStep"], analysis["finalText"])
+            return Observation("stop", analysis["finalStep"], analysis["finalText"],
+                               callback_sha256=analysis["callbackSha256"])
         if analysis["canceledStep"] is not None:
             return Observation("interrupted", analysis["canceledStep"])
-        if analysis["crossedUserInputStep"] is not None:
+        if analysis["boundaryStep"] is not None:
             if analysis["errorStep"] is not None and not analysis["errorIsTransient"] and not analysis["hasPendingBackground"]:
                 return Observation("error", analysis["errorStep"], analysis["errorDetail"])
-            return Observation("interrupted", anchor)
+            return Observation("interrupted", anchor, interruption_reason=(
+                "unrelated_system_message" if analysis["boundaryReason"] == "unrelated_system_message" else ""
+            ))
         if analysis["errorStep"] is not None and not analysis["hasPendingBackground"]:
             if analysis["transientGraceActive"]:
                 return Observation("working", analysis["errorStep"])
@@ -3324,7 +3415,10 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
                     disk_rec["updatedAt"] = int(time.time())
                     _atomic_write_json_private(tfile, disk_rec)
                 except OSError:
-                    pass
+                    if attempt_meta.get("wakeChannel") == AGY_SIDECAR:
+                        return False, "sidecar_record_unavailable"
+            elif attempt_meta.get("wakeChannel") == AGY_SIDECAR:
+                return False, "sidecar_record_unavailable"
         return True, None
 
     def _clear_inflight_disk(att_id: Optional[str], reason: str) -> None:
@@ -3385,7 +3479,7 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
         cand_token = uuid.uuid4().hex
         cand_attempt_id = f"att-{uuid.uuid4().hex[:12]}"
         cand_proof_file: Optional[str] = None
-        if composer_channel and persist_record_id and _PERSIST_RECORD_ID_RE.fullmatch(persist_record_id):
+        if (composer_channel or wake_channel == AGY_SIDECAR) and _PERSIST_RECORD_ID_RE.fullmatch(persist_record_id):
             cand_dir_p = cfg_mod.home_root() / "dispatches" / persist_record_id
             if cand_dir_p.is_dir():
                 cand_proof_file = str(cand_dir_p / f"submit-proof-{cand_attempt_id}.json")
@@ -3406,6 +3500,9 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
         }
         if cand_proof_file:
             attempt_meta["submitProofFile"] = cand_proof_file
+        if wake_channel == AGY_SIDECAR:
+            attempt_meta["sidecarRequest"] = f"{delivery_kind}:{persist_record_id}"
+            attempt_meta["sidecarId"] = binding["sidecarId"]
         gate_fn = active_hooks.get("write_gate")
         if callable(gate_fn):
             allowed, abort_reason = gate_fn(attempt_meta)
@@ -3521,6 +3618,85 @@ def wake_caller(task: dict[str, Any], message: str) -> dict[str, Any]:
         elif st != "submitted_unconfirmed":
             task.pop("submitProofFile", None)
         return out
+
+    if mode == "app" and caller_agent == "agy":
+        from . import agy_sidecar, agy_sidecar_config
+
+        binding = agy_sidecar_config.status()
+        # 未登记才沿用现有桌面路径。登记失效、App 未启动、目标不符都不得退回共享输入框。
+        if binding["selected"]:
+            def defer(reason: str) -> dict[str, Any]:
+                return _finalize(
+                    {"status": "not_queued", "wakeChannel": AGY_SIDECAR, "detail": reason},
+                    delivery_state="deferred", auto_resend=False, confirmed_not_sent=True,
+                )
+
+            if not binding["enabled"]:
+                return defer("sidecar_" + binding["reason"])
+            if not agy_sidecar.route_allowed():
+                return defer("sidecar_route_unconfirmed")
+            if binding.get("scope") != "all" and caller_session != binding["sessionId"]:
+                return defer("sidecar_session_mismatch")
+            if policy["effectiveApp"].casefold() != "antigravity" or any(
+                task.get(k) for k in ("callerWindow", "callerPane", "callerTab", "callerTty", "launchAppPath", "launchArgs")
+            ):
+                return defer("sidecar_target_constraint")
+            if task.get("_fromDesktopWait") or not _PERSIST_RECORD_ID_RE.fullmatch(persist_record_id):
+                return defer("sidecar_new_request_required")
+            if (not agy_sidecar.existing_session(caller_session) or not baseline_info.get("storeFingerprint")
+                    or baseline_info["baseline"].get("step", -1) < 0):
+                return defer("sidecar_baseline_unavailable")
+            aborted = _check_can_continue_before_action(AGY_SIDECAR)
+            if aborted is not None:
+                return aborted
+            deadline = time.monotonic() + (20.0 if delivery_deadline_epoch is None
+                                           else max(0.0, delivery_deadline_epoch - time.time()))
+
+            def before_send() -> Optional[dict[str, Any]]:
+                nonlocal aborted
+                # 与宿主交换元数据期间，路由、授权、用户输入或任务状态都可能已改变。
+                live = cfg_mod.evaluate_route_policy(caller_agent, requested_mode=policy_check_mode,
+                                                     requested_app=task.get("callerApp"), entry_kind="wake")
+                if live != policy or agy_sidecar_config.status() != binding:
+                    aborted = defer("sidecar_route_changed")
+                elif receipt_mod.capture_session_baseline(caller_agent, caller_session, mod_self) != baseline_info:
+                    aborted = defer("sidecar_conversation_changed")
+                else:
+                    aborted = _check_can_continue_before_action(AGY_SIDECAR)
+                    if aborted is None:
+                        aborted = _mark_sending(AGY_SIDECAR)
+                return aborted
+
+            response = agy_sidecar.send(
+                caller_session, message, request_id=f"{delivery_kind}:{persist_record_id}",
+                deadline=deadline, before_send=before_send, require_proof=True,
+            )
+            if aborted is not None:
+                return aborted
+            if response["attempted"] is False:
+                return defer("sidecar_" + response["reason"])
+            # 本次应答须与独立证明、托管进程的消费摘要相符，才记录已提交或认领实收。
+            exchange = response.get("exchangeSha256")
+            if not (response["attempted"] is True and response["ok"] is True
+                    and response["reason"] == "accepted" and current_attempt_id
+                    and isinstance(exchange, str) and agy_sidecar.verified_submission(
+                        cfg_mod.home_root() / "dispatches" / persist_record_id, task,
+                        kind=delivery_kind, claim=claim_id, sid=caller_session, sha=expected_sha,
+                        baseline=baseline_info, exchange=exchange,
+                    )):
+                return _finalize(
+                    {"status": "unknown", "wakeChannel": AGY_SIDECAR},
+                    delivery_state="submitted_unconfirmed", receipt_detail="sidecar_unconfirmed",
+                    auto_resend=False, submit_observed=False,
+                )
+            result = _finalize(
+                {"status": "woken", "wakeChannel": AGY_SIDECAR, "composerChannel": False, "receiptId": claim_id,
+                 "submitProofFile": current_submit_proof_file, "lastInFlightAttemptId": current_attempt_id},
+                check_authoritative=True, submit_observed=True,
+            )
+            if not result.get("receiptVerified"):
+                result["status"] = "unknown"
+            return result
 
     if mode == "notify":
         aborted_n = _check_can_continue_before_action("notify")

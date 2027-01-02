@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import adapters, protocol, receipt as receipt_mod
+from . import adapters, agy_sidecar, agy_sidecar_config, config, protocol, receipt as receipt_mod
 
 VERDICT_PASSED = "passed"
 VERDICT_FAILED = "failed"
@@ -58,21 +58,56 @@ def _parse_anchor_position(anchor: Any) -> Optional[int]:
 
 
 def _load_submit_proof(receipt_obj: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-    embedded = receipt_obj.get("submitProof")
-    if isinstance(embedded, dict):
-        return True, embedded
     pfile = receipt_obj.get("submitProofFile")
     if isinstance(pfile, str) and pfile.strip():
         path = Path(pfile)
-        if path.is_file():
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    return True, loaded
-            except Exception:
-                return False, {"reason": "corrupt_submit_proof_file"}
+        try:
+            snapshot = agy_sidecar_config._read(path)
+            loaded = json.loads(snapshot.raw, object_pairs_hook=agy_sidecar_config._object)
+            if snapshot.mode == 0o600 and isinstance(loaded, dict):
+                return True, loaded
+        except (OSError, ValueError, RuntimeError):
+            return False, {"reason": "corrupt_submit_proof_file"}
         return False, {"reason": "missing_submit_proof_file"}
     return False, {"reason": "missing_submit_proof"}
+
+
+def _sidecar_proof(target: dict, delivery: dict, baseline: Optional[dict]) -> Optional[dict]:
+    """证据包只提供预期身份。任务、证明与消费记录均从当前实例的规范路径独立读取。"""
+    key = target.get("recordId") or target.get("task")
+    claim = delivery.get("receiptId")
+    if (not isinstance(key, str) or not adapters._PERSIST_RECORD_ID_RE.fullmatch(key)
+            or target.get("app") != "Antigravity" or target.get("agent") != "agy"
+            or delivery.get("composerChannel") is not False or "submitProof" in delivery
+            or any(obj[k] != key for obj in (target, delivery) for k in ("task", "recordId") if k in obj)
+            or not isinstance(claim, str) or not baseline):
+        return None
+    folder = config.home_root() / "dispatches" / key
+    send = key.startswith("send-")
+    dispatch = not send and claim.startswith("send-")
+    try:
+        def read(name: str) -> dict:
+            raw = agy_sidecar_config._read(folder / name).raw
+            obj = json.loads(raw, object_pairs_hook=agy_sidecar_config._object)
+            return obj if isinstance(obj, dict) else {}
+
+        task = read("task.json")
+        saved = read("receipt.json") if send else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    ref = task.get("dispatchDelivery") if dispatch else task
+    if (not isinstance(ref, dict) or ref.get("receiptBaseline") != baseline
+            or any(ref.get(k) != delivery.get(k) for k in (
+                "expectedSha256", "lastInFlightAttemptId", "submitProofFile", "receiptAnchor",
+                "deliveryState", "receiptVerified", "submitObserved",
+            ))):
+        return None
+    proof = agy_sidecar.verified_record_submission(folder, task, saved=saved, dispatch=dispatch)
+    if (proof and proof["claimId"] == claim and proof["session"] == target.get("session")
+            and all(proof[k] == delivery[k] for k in ("attemptId", "claimId", "sidecarRequest", "sidecarId")
+                    if k in delivery)):
+        return proof
+    return None
 
 
 def normalize_host_coverage(raw: Optional[dict[str, Any]] = None) -> dict[str, dict[str, Any]]:
@@ -331,10 +366,26 @@ def verify_real_host_bundle(
 
     # 6) 校验本方 0600 提交归属证明（绝不把“仅返回码=0”或“仅输入框清空”当成实收通过！）
     submit_observed = receipt_obj.get("submitObserved") is True
-    proof_found, proof_obj = _load_submit_proof(receipt_obj)
+    channel = receipt_obj.get("via", receipt_obj.get("wakeChannel", receipt_obj.get("transport", "app")))
+    channel_ok = all(obj.get(k, channel) == channel for obj in (receipt_obj, target)
+                     for k in ("via", "wakeChannel", "transport"))
+    sidecar = channel == adapters.AGY_SIDECAR
+    if sidecar:
+        proof_obj = _sidecar_proof(target, receipt_obj, baseline) or {}
+        proof_found = bool(proof_obj)
+    else:
+        proof_found, proof_obj = _load_submit_proof(receipt_obj)
+        detail = proof_obj.get("submitDetail")
+        channel_ok = (
+            channel_ok and channel in ("app", "app_bg_zero_focus", "app_bg_skylight", "app_gentle_flash")
+            and receipt_obj.get("composerChannel", True) is True and proof_obj.get("transport") != adapters.AGY_SIDECAR
+            and "sidecarRequest" not in proof_obj and isinstance(detail, str)
+            and (detail in adapters._PROVEN_CLEARED_BG_DETAILS or detail in adapters._VALID_VERIFIED_BG_DETAILS)
+        )
     proof_sha = str(proof_obj.get("expectedSha256") or "").strip().lower() if proof_found else ""
     proof_ok = (
         submit_observed
+        and channel_ok
         and proof_found
         and proof_obj.get("submitObserved") is True
         and bool(exp_sha)
@@ -356,7 +407,7 @@ def verify_real_host_bundle(
             "",
             adapters,
             expected_sha=exp_sha,
-            composer_channel=True,
+            composer_channel=not sidecar,
         )
         if isinstance(live_scan, dict):
             auth_scan = dict(live_scan)
@@ -399,6 +450,10 @@ def verify_real_host_bundle(
             record("authoritative_unique_receipt", False, f"stale_pre_baseline_anchor(anchor={anchors[0]},base={base_pos})")
         elif not _is_hex64(matched_sha) or matched_sha != exp_sha:
             record("authoritative_unique_receipt", False, f"missing_or_mismatched_authoritative_sha(matched={matched_sha[:12]})")
+        elif sidecar and (not proof_ok or not agy_sidecar.verified_anchor(
+            config.home_root(), proof_obj, {**receipt_obj, "receiptBaseline": baseline}, auth_scan,
+        )):
+            record("authoritative_unique_receipt", False, "sidecar_anchor_unverified_or_contested")
         else:
             # 实时扫描按锚点返回匹配方式，JSON 存档会把整数键转成字符串。
             modes = auth_scan.get("matchModes")

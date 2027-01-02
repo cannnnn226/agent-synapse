@@ -24,11 +24,13 @@ class Observation:
       - "working": 检测到本轮工具调用或进行中活动（开工实证）
       - "stop": 正常完成终态，text 为可见最终回复
       - "error": 异常终态
-      - "interrupted": 原消息失效或被新真实用户输入打断
+      - "interrupted": 原消息失效或被其他请求打断，不携带外部正文
     """
     kind: str
     sequence: int
     text: str = ""
+    interruption_reason: str = ""
+    callback_sha256: str = ""
 
     @property
     def is_terminal(self) -> bool:

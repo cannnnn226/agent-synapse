@@ -29,6 +29,8 @@ CAPABILITIES: tuple[str, ...] = (
     "receipt_audit_readonly_v1",
     "real_host_evidence_verifier_v1",
     "mcp_only_bridge_17_tools",
+    "agy_app_sidecar_v1",
+    "agy_app_sidecar_all_sessions_v1",
 )
 
 
